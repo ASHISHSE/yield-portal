@@ -139,7 +139,7 @@ def engineer_features(df, feats, group_col=None, add_squares=False):
 
     for c in feats:  # deviation from the group's own multi-year mean (year-to-year signal)
         if group_col and group_col in out:
-            dev = out[c] - out.groupby(group_col)[c].transform("mean")
+            dev = out[c] - out.groupby(group_col, dropna=False)[c].transform("mean")
         else:
             dev = out[c] - out[c].mean()
         add(f"{c}_dev", dev.fillna(0))
@@ -153,7 +153,7 @@ def engineer_features(df, feats, group_col=None, add_squares=False):
 def add_history_features(df, group_col, year_col, yield_col):
     """Previous-year yield and expanding mean of earlier yields (never uses the row's own or future yield)."""
     out = df.sort_values([group_col, year_col]).copy()
-    g = out.groupby(group_col)[yield_col]
+    g = out.groupby(group_col, dropna=False)[yield_col]
     out["hist_prev_yield"] = g.transform(lambda s: s.ffill().shift(1))
     out["hist_mean_yield"] = g.transform(lambda s: s.expanding().mean().shift(1))
     return out.sort_index(), ["hist_prev_yield", "hist_mean_yield"]
@@ -197,16 +197,24 @@ def evaluate_imputers(X: pd.DataFrame, frac=0.1, seed=42, max_rows=2500, include
     return rep.sort_values("Normalised RMSE (lower = better)").reset_index(drop=True)
 
 
-def auto_impute(X: pd.DataFrame, auto=True, seed=42, light=False):
-    """Returns (filled frame, report frame, chosen imputer name). No missing -> returned unchanged."""
+def auto_impute(X: pd.DataFrame, auto=True, seed=42):
+    """Returns (filled frame, report frame, chosen imputer name). Columns that are completely empty
+    cannot be learned from, so they are filled with 0 (and listed in the report)."""
     if not X.isna().any().any():
         return X.copy(), pd.DataFrame({"Info": ["No missing values in the selected features"]}), "None needed"
-    rep = evaluate_imputers(X, seed=seed, max_rows=1500 if light else 2500, include_rf=not light) if auto else pd.DataFrame(
+    empty = [c for c in X.columns if X[c].isna().all()]
+    Xv = X.drop(columns=empty)
+    rep = evaluate_imputers(Xv, seed=seed) if auto else pd.DataFrame(
         {"Imputer": ["Iterative (BayesianRidge)"], "Normalised RMSE (lower = better)": [np.nan]})
     best = rep.dropna().iloc[0, 0] if rep.dropna().shape[0] else "Median"
-    imp = _imputers(seed, include_rf=not light)[best]
-    filled = pd.DataFrame(imp.fit_transform(X.values.astype(float)), columns=X.columns, index=X.index)
-    return filled, rep, best
+    imp = _imputers(seed)[best]
+    filled = pd.DataFrame(imp.fit_transform(Xv.values.astype(float)), columns=Xv.columns, index=X.index)
+    for c in empty:
+        filled[c] = 0.0
+    if empty:
+        rep = pd.concat([rep, pd.DataFrame({"Imputer": [f"WARNING: empty columns set to 0: {', '.join(empty)}"],
+                                            "Normalised RMSE (lower = better)": [np.nan]})], ignore_index=True)
+    return filled[list(X.columns)], rep, best
 
 
 # =============================================================================
@@ -215,7 +223,7 @@ def auto_impute(X: pd.DataFrame, auto=True, seed=42, light=False):
 def correlation_table(df, feats, yield_col, group_col=None, thr=0.10):
     lab = df[df[yield_col].notna()].copy()
     y = lab[yield_col]
-    y_dev = y - (lab.groupby(group_col)[yield_col].transform("mean") if group_col else y.mean())
+    y_dev = y - (lab.groupby(group_col, dropna=False)[yield_col].transform("mean") if group_col else y.mean())
     Xf = lab[feats].apply(lambda s: s.fillna(s.median()))
     try:
         mi = mutual_info_regression(Xf, y, random_state=0)
@@ -223,7 +231,7 @@ def correlation_table(df, feats, yield_col, group_col=None, thr=0.10):
         mi = np.full(len(feats), np.nan)
     rows = []
     for c, m in zip(feats, mi):
-        x_dev = lab[c] - (lab.groupby(group_col)[c].transform("mean") if group_col else lab[c].mean())
+        x_dev = lab[c] - (lab.groupby(group_col, dropna=False)[c].transform("mean") if group_col else lab[c].mean())
         rows.append(dict(Feature=c,
                          Pearson=lab[c].corr(y), Spearman=lab[c].corr(y, method="spearman"),
                          Within_cluster_Pearson=x_dev.corr(y_dev), Mutual_info=m))
@@ -411,7 +419,7 @@ def make_sample_weights(df, group_col, year_col, yield_col, half_life=None, clus
     if half_life:
         w *= 0.5 ** ((df[year_col].max() - df[year_col].values) / float(half_life))
     if cluster_weighting and group_col:
-        g = df.groupby(group_col)[yield_col]
+        g = df.groupby(group_col, dropna=False)[yield_col]
         cv = (g.transform("std") / g.transform("mean")).fillna(g.transform("std").median() / df[yield_col].mean())
         cw = 1.0 / (cv.fillna(cv.median()).values + 0.05)
         cw = np.clip(cw / np.nanmean(cw), 0.5, 2.0)
