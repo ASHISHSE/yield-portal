@@ -702,7 +702,9 @@ class Portal(QMainWindow):
             hist = []
             if hist_on:
                 fe, hist = yc.add_history_features(fe, cf["group"], cf["year"], cf["yld"])
-            allf = feats + created + hist
+            allf = [c for c in feats + created + hist if fe[c].notna().any()]
+            created = [c for c in created if c in allf]
+            hist = [c for c in hist if c in allf]
             progress(0.5, "Filling gaps (testing imputers) ...")
             X, rep, best = yc.auto_impute(fe[allf], auto)
             filled = fe.copy()
