@@ -1,17 +1,32 @@
-"""Build a double-click desktop app for the OS you are on:  python build_portal.py
-Output: dist/YieldPortal/  (YieldPortal.exe on Windows, YieldPortal on Linux, YieldPortal.app on macOS)"""
-import importlib.util
-import os
-
-import PyInstaller.__main__ as pi
-
-sep = os.pathsep
-args = ["portal.py", "--name", "YieldPortal", "--noconfirm", "--clean", "--windowed",
-        "--hidden-import=yield_core", "--collect-submodules=sklearn", "--collect-data=sklearn",
-        "--collect-data=matplotlib", "--exclude-module=tensorflow", "--exclude-module=tkinter"]
-for pkg in ("xgboost", "lightgbm", "docx", "geopandas", "pyogrio", "shapely", "pyproj", "openpyxl", "torch"):
-    if importlib.util.find_spec(pkg):
-        args.append(f"--collect-all={pkg}")
-    else:
-        print(f"(optional package not installed, skipped: {pkg})")
-pi.run(args)
+name: Build desktop portal (Windows / macOS / Linux)
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -r requirements-portal.txt
+      - run: python build_portal.py
+      - name: Pack (keeps executable bit on Mac/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: tar -czf YieldPortal-${{ runner.os }}.tar.gz -C dist .
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'Windows'
+        with:
+          name: YieldPortal-${{ runner.os }}
+          path: YieldPortal-${{ runner.os }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: YieldPortal-Windows
+          path: dist/YieldPortal
