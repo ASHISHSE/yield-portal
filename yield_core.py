@@ -12,6 +12,7 @@ Pipeline
 """
 from __future__ import annotations
 
+import difflib
 import io
 import re
 import warnings
@@ -175,22 +176,33 @@ def _imputers(seed=42, include_rf=True):
     return d
 
 
-def evaluate_imputers(X: pd.DataFrame, frac=0.1, seed=42, max_rows=2500, include_rf=True):
+def _prep_for_impute(X):
+    """Remove infinities, winsorise extreme values (0.5%-99.5%) and z-score each column.
+    Ratio features can explode when a denominator is close to zero; this keeps imputers stable."""
+    X = X.replace([np.inf, -np.inf], np.nan).astype(float)
+    X = X.clip(lower=X.quantile(0.005), upper=X.quantile(0.995), axis=1)
+    mu = X.mean()
+    sd = X.std().replace(0, 1).fillna(1)
+    return (X - mu) / sd, mu, sd
+
+
+def evaluate_imputers(X: pd.DataFrame, frac=0.1, seed=42, max_rows=2500):
     rng = np.random.default_rng(seed)
-    Xs = X.sample(min(len(X), max_rows), random_state=seed).reset_index(drop=True)
+    Xp, _, _ = _prep_for_impute(X)
+    Xs = Xp.sample(min(len(Xp), max_rows), random_state=seed).reset_index(drop=True)
     arr = Xs.values.astype(float)
     obs = np.argwhere(~np.isnan(arr))
     pick = obs[rng.choice(len(obs), size=max(10, int(frac * len(obs))), replace=False)]
     truth = arr[pick[:, 0], pick[:, 1]]
     masked = arr.copy()
     masked[pick[:, 0], pick[:, 1]] = np.nan
-    sd = np.nanstd(arr, axis=0) + 1e-9
     rows = []
-    for name, imp in _imputers(seed, include_rf).items():
+    for name, imp in _imputers(seed).items():
         try:
             filled = imp.fit_transform(masked)
-            err = (filled[pick[:, 0], pick[:, 1]] - truth) / sd[pick[:, 1]]
-            rows.append((name, float(np.sqrt(np.mean(err ** 2)))))
+            err = filled[pick[:, 0], pick[:, 1]] - truth
+            score = float(np.sqrt(np.mean(err ** 2)))
+            rows.append((name, score if np.isfinite(score) else np.nan))
         except Exception:
             rows.append((name, np.nan))
     rep = pd.DataFrame(rows, columns=["Imputer", "Normalised RMSE (lower = better)"])
@@ -198,21 +210,45 @@ def evaluate_imputers(X: pd.DataFrame, frac=0.1, seed=42, max_rows=2500, include
 
 
 def auto_impute(X: pd.DataFrame, auto=True, seed=42):
-    """Returns (filled frame, report frame, chosen imputer name). Columns that are completely empty
-    cannot be learned from, so they are filled with 0 (and listed in the report)."""
+    """Returns (filled frame, report frame, chosen imputer name).
+    Extreme values are winsorised, empty columns are set to 0, and if an imputer fails or returns
+    non-finite numbers the next best one is used (Median is the last resort), so this never crashes."""
+    X = X.replace([np.inf, -np.inf], np.nan)
     if not X.isna().any().any():
         return X.copy(), pd.DataFrame({"Info": ["No missing values in the selected features"]}), "None needed"
     empty = [c for c in X.columns if X[c].isna().all()]
     Xv = X.drop(columns=empty)
-    rep = evaluate_imputers(Xv, seed=seed) if auto else pd.DataFrame(
-        {"Imputer": ["Iterative (BayesianRidge)"], "Normalised RMSE (lower = better)": [np.nan]})
-    best = rep.dropna().iloc[0, 0] if rep.dropna().shape[0] else "Median"
-    imp = _imputers(seed)[best]
-    filled = pd.DataFrame(imp.fit_transform(Xv.values.astype(float)), columns=Xv.columns, index=X.index)
+    if auto:
+        rep = evaluate_imputers(Xv, seed=seed)
+        order = list(rep.dropna().iloc[:, 0])
+    else:
+        rep = pd.DataFrame({"Imputer": ["Iterative (BayesianRidge)"], "Normalised RMSE (lower = better)": [np.nan]})
+        order = ["Iterative (BayesianRidge)", "KNN (k=5)"]
+    order += [n for n in ("Median",) if n not in order]
+    Xp, mu, sd = _prep_for_impute(Xv)
+    best, arr, failed = None, None, []
+    for name in order:
+        try:
+            out = _imputers(seed)[name].fit_transform(Xp.values)
+            if out.shape == Xp.shape and np.isfinite(out).all():
+                best, arr = name, out
+                break
+            failed.append(name)
+        except Exception:
+            failed.append(name)
+    if arr is None:
+        best = "Median"
+        arr = Xp.fillna(Xp.median()).fillna(0).values
+    filled = pd.DataFrame(arr, columns=Xv.columns, index=X.index) * sd + mu
     for c in empty:
         filled[c] = 0.0
+    notes = []
     if empty:
-        rep = pd.concat([rep, pd.DataFrame({"Imputer": [f"WARNING: empty columns set to 0: {', '.join(empty)}"],
+        notes.append(f"empty columns set to 0: {', '.join(empty)}")
+    if failed:
+        notes.append(f"skipped (failed): {', '.join(failed)}")
+    if notes:
+        rep = pd.concat([rep, pd.DataFrame({"Imputer": ["NOTE: " + "; ".join(notes)],
                                             "Normalised RMSE (lower = better)": [np.nan]})], ignore_index=True)
     return filled[list(X.columns)], rep, best
 
@@ -525,20 +561,62 @@ DEFAULT_ALIASES = {  # old / variant spelling -> current name (user can edit in 
     "buldana": "buldhana", "gondiya": "gondia", "yeotmal": "yavatmal",
     "nasik": "nashik", "sholapur": "solapur", "amaravati": "amravati",
 }
+# Marathi (Devanagari) district names -> current English name. Used internally so Marathi news is understood.
+MARATHI_ALIASES = {
+    "लातूर": "latur", "नागपूर": "nagpur", "पुणे": "pune", "नाशिक": "nashik", "ठाणे": "thane", "पालघर": "palghar",
+    "रायगड": "raigad", "रत्नागिरी": "ratnagiri", "सिंधुदुर्ग": "sindhudurg", "कोल्हापूर": "kolhapur",
+    "सांगली": "sangli", "सातारा": "satara", "सोलापूर": "solapur", "अहिल्यानगर": "ahilyanagar",
+    "अहमदनगर": "ahilyanagar", "धुळे": "dhule", "नंदुरबार": "nandurbar", "जळगाव": "jalgaon",
+    "छत्रपती संभाजीनगर": "chhatrapati sambhajinagar", "औरंगाबाद": "chhatrapati sambhajinagar",
+    "जालना": "jalna", "बीड": "beed", "धाराशिव": "dharashiv", "उस्मानाबाद": "dharashiv", "नांदेड": "nanded",
+    "हिंगोली": "hingoli", "परभणी": "parbhani", "बुलढाणा": "buldhana", "अकोला": "akola", "वाशिम": "washim",
+    "अमरावती": "amravati", "यवतमाळ": "yavatmal", "वर्धा": "wardha", "भंडारा": "bhandara", "गोंदिया": "gondia",
+    "चंद्रपूर": "chandrapur", "गडचिरोली": "gadchiroli", "मुंबई": "mumbai",
+}
+CROP_MARATHI = {"paddy": "भात", "rice": "भात", "soybean": "सोयाबीन", "cotton": "कापूस", "tur": "तूर",
+                "jowar": "ज्वारी", "maize": "मका", "bajra": "बाजरी", "sugarcane": "ऊस", "gram": "हरभरा",
+                "wheat": "गहू", "onion": "कांदा", "groundnut": "भुईमूग"}
+
+
+def all_aliases(user_aliases=None):
+    """User-editable English aliases + built-in Marathi district names."""
+    return {**MARATHI_ALIASES, **(user_aliases or {})}
+
+
+def marathi_names_for(canon):
+    return [k for k, v in MARATHI_ALIASES.items() if v == canon]
+
+
 _STOP = re.compile(r"\b(taluka|tahsil|tehsil|circle|mandal|district|dist|block|tq|tal)\b")
+_PUNCT = re.compile(r"[!-/:-@\[-`{-~।॥“”‘’–—]+")          # ASCII + Devanagari punctuation (letters/matras are kept)
+_DEVNUM = str.maketrans("०१२३४५६७८९", "0123456789")
+
+
+def _clean(s):
+    s = str(s).lower().translate(_DEVNUM)
+    return " ".join(_PUNCT.sub(" ", s).split())
 
 
 def _alias_regex(aliases):
     keys = set(aliases) | set(aliases.values())
-    return re.compile(r"\b(" + "|".join(sorted(map(re.escape, keys), key=len, reverse=True)) + r")\b")
+    asc = [k for k in keys if k and k.isascii()]
+    dev = [k for k in keys if k and not k.isascii()]
+    parts = []
+    if asc:   # English names need word boundaries
+        parts.append(r"\b(?:" + "|".join(sorted(map(re.escape, asc), key=len, reverse=True)) + r")\b")
+    if dev:   # Marathi names are often glued to suffixes (लातूरमध्ये), so no trailing boundary
+        parts.append("(?:" + "|".join(sorted(map(re.escape, dev), key=len, reverse=True)) + ")")
+    return re.compile("|".join(parts))
+
+
+def _alias_sub(rx, aliases, s):
+    out = rx.sub(lambda m: " " + aliases.get(m.group(0), m.group(0)) + " ", s)
+    return " ".join(out.split())
 
 
 def norm_name(s, aliases):
-    s = str(s).lower()
-    s = _STOP.sub(" ", s)
-    s = re.sub(r"[^a-z0-9 ]+", " ", s)
-    s = " ".join(s.split())
-    return _alias_regex(aliases).sub(lambda m: aliases.get(m.group(1), m.group(1)), s)
+    s = _STOP.sub(" ", str(s).lower())
+    return _alias_sub(_alias_regex(aliases), aliases, _clean(s))
 
 
 def build_region_list(df, level_cols, aliases):
@@ -554,18 +632,27 @@ def build_region_list(df, level_cols, aliases):
 
 
 NEG = {"severe": ["drought", "dry spell", "crop failure", "crop loss", "washed away", "submerged", "devastat",
-                  "wilted", "dried up", "total loss", "heavy loss"],
+                  "wilted", "dried up", "total loss", "heavy loss",
+                  "दुष्काळ", "पावसाचा खंड", "पीक वाया", "पिके वाया", "करपली", "करपले", "नापिकी"],
        "moderate": ["flood", "excess rain", "heavy rain", "waterlogging", "hailstorm", "pest", "bollworm",
                     "mosaic", "stem borer", "blast", "delayed monsoon", "rainfall deficit", "deficit rain",
-                    "damage", "affected", "dip in yield", "yield loss", "lower yield"],
-       "mild": ["erratic", "untimely", "stress", "below normal", "lower sowing", "reduced sowing"]}
+                    "damage", "affected", "dip in yield", "yield loss", "lower yield",
+                    "अतिवृष्टी", "पूर", "गारपीट", "कीड", "खोडकिडा", "रोग", "पाणी साचले", "नुकसान", "बाधित"],
+       "mild": ["erratic", "untimely", "stress", "below normal", "lower sowing", "reduced sowing",
+                "अनियमित", "अवकाळी", "कमी पाऊस", "पेरणी लांबली"]}
 POS = ["bumper", "good yield", "favourable", "favorable", "above normal", "surplus", "good rainfall",
-       "healthy crop", "record production", "normal monsoon"]
+       "healthy crop", "record production", "normal monsoon",
+       "चांगला पाऊस", "भरघोस", "बंपर", "समाधानकारक पाऊस", "चांगले उत्पादन"]
+GENERIC_CROP_WORDS = ["kharif", "crop", "crops", "farmer", "farmers", "खरीप", "पीक", "पिके", "पिका", "शेतकरी", "शेतकऱ्य"]
 SEV_PCT = {"severe": 20.0, "moderate": 10.0, "mild": 4.0}
 POS_PCT = -4.0
-_PCT = re.compile(r"(\d{1,3}(?:\.\d+)?)\s?(?:%|per ?cent|percent)", re.I)
-_LOSSW = re.compile(r"damage|loss|affected|declin|drop|fall|reduc|lower|deficit|hit|destroy|wash", re.I)
+_PCT = re.compile(r"(\d{1,3}(?:\.\d+)?)\s?(?:%|per ?cent|percent|टक्के|टक्का)", re.I)
+_LOSSW = re.compile(r"damage|loss|affected|declin|drop|fall|reduc|lower|deficit|hit|destroy|wash|"
+                    r"नुकसान|घट|कमी|वाया|बाधित|करपल|खंड", re.I)
 _YLD = re.compile(r"(\d+(?:[.,]\d+)?)\s*(kg|quintals?|qtl|q|tonnes?|tons?|t)\s*(?:/|per)\s*(?:ha|hectare)", re.I)
+_YLD_MR = re.compile(r"(?:(\d+(?:[.,]\d+)?)\s*(क्विंटल|किलो|टन)\s*(?:प्रति\s*)?(?:हेक्टर|हेक्टरी))|"
+                     r"(?:हेक्टरी\s*(\d+(?:[.,]\d+)?)\s*(क्विंटल|किलो|टन))")
+_MR_UNIT = {"क्विंटल": "quintal", "किलो": "kg", "टन": "tonne"}
 
 
 def _to_unit(val, from_u, to_u):
@@ -575,18 +662,19 @@ def _to_unit(val, from_u, to_u):
 
 
 def analyse_text(text, regions, crop_words, default_year, aliases, source="", unit="kg/ha", url="", year_hint=None):
-    """Find (region, year, damage %, stated yield) statements in free text."""
+    """Find (region, year, damage %, stated yield) statements in English or Marathi text."""
     if regions.empty:
         return []
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
-    pat_alias = _alias_regex(aliases)
-    cw = [w.lower() for w in crop_words] + ["kharif", "crop", "crops", "farmer", "farmers"]
+    aliases = all_aliases(aliases)
+    text = str(text).translate(_DEVNUM)
+    sents = [s.strip() for s in re.split(r"(?<=[.!?।])\s+|\n+", text) if s.strip()]
+    rx = _alias_regex(aliases)
+    cw = [w.lower() for w in crop_words] + [CROP_MARATHI[w.lower()] for w in crop_words if w.lower() in CROP_MARATHI] \
+        + GENERIC_CROP_WORDS
     out = []
     prev_hit, prev_txt = None, ""
     for ch in sents:
-        low = ch.lower()
-        canon_txt = pat_alias.sub(lambda m: aliases.get(m.group(1), m.group(1)), re.sub(r"[^a-z0-9 ]+", " ", low))
-        canon_txt = " ".join(canon_txt.split())
+        canon_txt = _alias_sub(rx, aliases, _clean(ch))
         hit = regions[regions["canon"].apply(lambda c: re.search(rf"\b{re.escape(c)}\b", canon_txt) is not None)]
         ctx_txt = ch
         if hit.empty and prev_hit is not None:      # region named in the previous sentence carries over
@@ -600,15 +688,15 @@ def analyse_text(text, regions, crop_words, default_year, aliases, source="", un
         sev = next((k for k in ("severe", "moderate", "mild") if any(w in low for w in NEG[k])), None)
         pos = any(w in low for w in POS)
         dmg, kind = None, ""
-        for m in _PCT.finditer(ch.lower()):
+        cl = ch.lower()
+        for m in _PCT.finditer(cl):
             v = float(m.group(1))
             if v > 100:
                 continue
-            cl = ch.lower()
             ctx = cl[max(0, m.start() - 80): m.end() + 80]
             if _LOSSW.search(ctx):
                 near = cl[max(0, m.start() - 40): m.end() + 40]
-                if re.search(r"rain|monsoon", near):
+                if re.search(r"rain|monsoon|पाऊस|मान्सून", near):
                     dmg, kind = v * 0.3, "rainfall deviation x0.3 (heuristic)"
                 else:
                     dmg, kind = v, "stated damage/loss %"
@@ -621,6 +709,11 @@ def analyse_text(text, regions, crop_words, default_year, aliases, source="", un
         ym = _YLD.search(ch)
         if ym:
             sy = _to_unit(float(ym.group(1).replace(",", ".")), ym.group(2), unit)
+        else:
+            mm = _YLD_MR.search(ch)
+            if mm:
+                val, u = (mm.group(1), mm.group(2)) if mm.group(1) else (mm.group(3), mm.group(4))
+                sy = _to_unit(float(val.replace(",", ".")), _MR_UNIT[u], unit)
         if dmg is None and sy is None:
             continue
         yrs = [int(y) for y in re.findall(r"\b(20[1-4]\d)\b", ctx_txt)]
@@ -688,6 +781,165 @@ def fetch_google_news(region, crop, year, max_items=8, timeout=15):
         if len(items) >= max_items:
             break
     return items
+
+
+# ---------- multi-source news (state / local / agriculture / government press) with de-duplication
+NEWS_SOURCE_GROUPS = {
+    "English press (state & national)": dict(lang="en", engine="google", examples="The Hindu, Times of India, Hindustan Times, Indian Express, Mid-day, Free Press Journal, Nagpur Today, Pune Mirror",
+        domains=["thehindu.com", "timesofindia.indiatimes.com", "hindustantimes.com", "indianexpress.com",
+                 "business-standard.com", "thehindubusinessline.com", "mid-day.com", "freepressjournal.in",
+                 "nagpurtoday.in", "punemirror.com"]),
+    "Marathi press (state & local)": dict(lang="mr", engine="google", examples="Lokmat, Loksatta, eSakal, Maharashtra Times, Pudhari, Divya Marathi, ABP Majha, TV9 Marathi, Saam TV, News18 Lokmat",
+        domains=["lokmat.com", "loksatta.com", "esakal.com", "maharashtratimes.com", "pudhari.news",
+                 "divyamarathi.bhaskar.com", "abpmajha.abplive.com", "tv9marathi.com", "saamtv.com",
+                 "lokmat.news18.com", "marathi.hindustantimes.com"]),
+    "Agriculture press": dict(lang="both", engine="google", examples="Agrowon, Krishi Jagran, Rural Voice, Down To Earth",
+        domains=["agrowon.com", "krishijagran.com", "ruralvoice.in", "downtoearth.org.in"]),
+    "Government & IMD": dict(lang="en", engine="google", examples="PIB, Maharashtra Government, Maharashtra Agriculture Dept, IMD",
+        domains=["pib.gov.in", "maharashtra.gov.in", "mahaagri.gov.in", "imd.gov.in"]),
+    "Bing News (open web)": dict(lang="both", engine="bing", examples="any other site Bing News indexes", domains=[]),
+}
+SEARCH_TOPICS = {   # topic -> (English terms, Marathi terms)
+    "Drought / dry spell": (['drought', '"dry spell"', '"rainfall deficit"'], ['दुष्काळ', '"पावसाचा खंड"', '"कमी पाऊस"']),
+    "Flood / excess rain": (['flood', '"heavy rain"', 'waterlogging', 'hailstorm'], ['अतिवृष्टी', 'पूर', 'गारपीट']),
+    "Crop damage / loss": (['"crop damage"', '"crop loss"', 'panchnama'], ['"पीक नुकसान"', '"पिकांचे नुकसान"', 'पंचनामे']),
+    "Pests & disease": (['pest', 'disease', 'bollworm', '"yellow mosaic"'], ['कीड', 'रोग', '"किडीचा प्रादुर्भाव"']),
+    "Crop insurance (PMFBY) claims": (['"crop insurance"', 'PMFBY'], ['पीकविमा', '"पीक विमा"']),
+    "Yield / production estimate": (['yield', 'production', 'CCE'], ['उत्पादन', 'उत्पन्न', '"पीक कापणी"']),
+    "Sowing & monsoon progress": (['sowing', 'monsoon'], ['पेरणी', 'मान्सून']),
+}
+_NEWS_HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+
+def _title_key(t):
+    t = re.sub(r"\s+[-–|]\s+[^-–|]{2,45}$", "", str(t))     # drop a trailing " - Publisher"
+    return _clean(t)
+
+
+def _similar(a, b, thr=0.82):
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    ta, tb = set(a.split()), set(b.split())
+    if ta and tb and len(ta & tb) / len(ta | tb) >= 0.7:
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= thr
+
+
+class Deduper:
+    """Remembers every article already kept (same link or near-identical headline) so it is never shown twice."""
+
+    def __init__(self):
+        self.keys, self.links = [], set()
+
+    def is_dup(self, title, link=""):
+        k = _title_key(title)
+        if (link and link in self.links) or any(_similar(k, o) for o in self.keys):
+            return True
+        self.keys.append(k)
+        if link:
+            self.links.add(link)
+        return False
+
+
+def dedupe_evidence(df):
+    """Keep one row per story for each region and year (same story from other outlets/queries is dropped)."""
+    if df is None or df.empty:
+        return df
+    keep, seen = [], {}
+    for idx, row in df.iterrows():
+        g = (str(row["region"]).lower(), str(row["year"]))
+        key = _title_key(str(row["snippet"])[:140])
+        lst = seen.setdefault(g, [])
+        if any(_similar(key, o) for o in lst):
+            continue
+        lst.append(key)
+        keep.append(idx)
+    return df.loc[keep].reset_index(drop=True)
+
+
+def _parse_rss(content):
+    import urllib.parse
+    import xml.etree.ElementTree as ET
+    items = []
+    for it in ET.fromstring(content).iter("item"):
+        d = {c.tag.split("}")[-1].lower(): (c.text or "") for c in it}
+        link = d.get("link", "")
+        if "bing.com" in link and "url=" in link:              # Bing wraps the real address
+            link = urllib.parse.parse_qs(urllib.parse.urlparse(link).query).get("url", [link])[0]
+        try:
+            pub = parsedate_to_datetime(d.get("pubdate", ""))
+        except Exception:
+            continue
+        title = d.get("title", "")
+        desc = re.sub(r"<[^>]+>", " ", unescape(d.get("description", "")))
+        desc = " ".join(desc.split())
+        text = desc if desc.lower().startswith(title.lower()[:40]) and desc else f"{title}. {desc}"
+        items.append(dict(title=title, text=text, link=link, source=d.get("source", "") or "news", pub=pub))
+    return items
+
+
+def fetch_news_multi(region, crop, year, groups, topics, extra="", aliases=None, deduper=None, per_query=12,
+                     timeout=15, pause=0.3):
+    """Search the chosen source groups for one region and season. Returns (articles, stats, errors).
+    Articles are de-duplicated (also against `deduper` from earlier calls)."""
+    import time
+    import urllib.parse
+    import requests
+    dd = deduper or Deduper()
+    al = all_aliases(aliases)
+    canon = norm_name(region, al)
+    mr_names = marathi_names_for(canon)
+    en_terms = " OR ".join(t for tp in topics for t in SEARCH_TOPICS[tp][0])
+    mr_terms = " OR ".join(t for tp in topics for t in SEARCH_TOPICS[tp][1])
+    crop_mr = CROP_MARATHI.get(str(crop).lower(), crop)
+    start, end = pd.Timestamp(year=year, month=6, day=1), pd.Timestamp(year=year + 1, month=3, day=31)
+    dates = f"after:{year}-06-01 before:{year + 1}-03-31"
+    arts, stats, errors = [], {}, []
+
+    def run(label, url):
+        try:
+            r = requests.get(url, headers=_NEWS_HEADERS, timeout=timeout)
+            r.raise_for_status()
+            got = dup = 0
+            for it in _parse_rss(r.content):
+                pub = pd.Timestamp(it["pub"]).tz_localize(None) if pd.Timestamp(it["pub"]).tzinfo else pd.Timestamp(it["pub"])
+                if not (start <= pub <= end):
+                    continue
+                if dd.is_dup(it["title"], it["link"]):
+                    dup += 1
+                    continue
+                it.update(date=pub.date().isoformat(), group=label)
+                arts.append(it)
+                got += 1
+                if got >= per_query:
+                    break
+            s_ = stats.setdefault(label, dict(articles=0, duplicates=0))
+            s_["articles"] += got
+            s_["duplicates"] += dup
+        except Exception as e:
+            errors.append(f"{region} {year} [{label}]: {str(e)[:70]}")
+        time.sleep(pause)
+
+    for label in groups:
+        spec = NEWS_SOURCE_GROUPS[label]
+        langs = ["en", "mr"] if spec["lang"] == "both" else [spec["lang"]]
+        for lg in langs:
+            place = region if lg == "en" or not mr_names else mr_names[0]
+            cropw = crop if lg == "en" else crop_mr
+            terms = en_terms if lg == "en" else mr_terms
+            if spec["engine"] == "google":
+                site = "(" + " OR ".join(f"site:{d}" for d in spec["domains"]) + ")"
+                q = f'"{place}" {cropw} ({terms}) {extra} {site} {dates}'
+                url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+                    {"q": q, "hl": "en-IN" if lg == "en" else "mr", "gl": "IN", "ceid": "IN:en" if lg == "en" else "IN:mr"})
+            else:
+                q = f'{place} {"Maharashtra " if lg == "en" else ""}{cropw} ({terms}) {extra}'
+                url = "https://www.bing.com/news/search?" + urllib.parse.urlencode(
+                    {"q": q, "format": "rss", "setlang": "en-IN" if lg == "en" else "mr-IN", "cc": "IN"})
+            run(label + (" (Marathi)" if lg == "mr" else ""), url)
+    return arts, stats, errors
 
 
 def aggregate_evidence(pred_df, evid, level_cols, aliases, year_col, cap_neg=40.0, cap_pos=5.0):
