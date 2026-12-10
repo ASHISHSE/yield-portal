@@ -1,1241 +1,1052 @@
 """
-Crop Yield Predictor - desktop portal (PyQt5).
-Run:  python portal.py        (keep yield_core.py in the same folder)
+yield_core.py - engine for the Crop Yield Prediction app (no Streamlit code here).
 
-Developed by: Ashish Selokar  |  ashish111.selokar@gmail.com
+Pipeline
+  1. detect columns -> clean -> drop unusable features
+  2. label-free feature engineering (ratios, ranges, SAR cross-pol, NDVI x rain, cluster anomalies)
+     + optional previous-year yield features (time-aware, no look-ahead)
+  3. gap filling: several imputers are tested by hiding known values; the best one is used
+  4. correlation report (Pearson, Spearman, within-cluster, mutual information)
+  5. many models, validated via LOYO / GroupKFold / KFold; ensemble weighted by out-of-fold RMSE
+  6. ground evidence (news / uploaded reports / CCE) -> adjustment of the model yield
 """
-import datetime as dt
-import importlib.util
-import io
-import multiprocessing
-import os
-import sys
-import traceback
+from __future__ import annotations
 
-os.environ.setdefault("QT_API", "pyqt5")   # make matplotlib use PyQt5
+import difflib
+import io
+import re
+import warnings
+from email.utils import parsedate_to_datetime
+from html import unescape
 
 import numpy as np
 import pandas as pd
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.figure import Figure
-from PyQt5.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, pyqtSignal
-from PyQt5.QtGui import QColor, QFont
-from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
-                             QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-                             QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
-                             QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                             QProgressBar, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QTableView,
-                             QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
-
-import yield_core as yc
-
-HAS_TORCH = importlib.util.find_spec("torch") is not None
-HAS_TF = importlib.util.find_spec("tensorflow") is not None
-
-# ----------------------------------------------------------------------------- theme
-GREEN_DARK, GREEN, GOLD = "#0b3d2e", "#2e9e5b", "#f2b632"
-QSS = f"""
-QWidget {{ font-family: 'Segoe UI','Helvetica Neue',Arial; font-size: 13px; color: #1d2b24; }}
-QWidget#page {{ background: #f3f6f4; }}
-QScrollArea {{ background: #f3f6f4; border: none; }}
-QFrame#sidebar {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 {GREEN_DARK}, stop:1 #14573f); }}
-QLabel#brand {{ color: white; font-size: 20px; font-weight: bold; }}
-QLabel#brandSub {{ color: #a9d6bd; font-size: 11px; }}
-QLabel#sideFoot {{ color: #a9d6bd; font-size: 10px; }}
-QPushButton#nav {{ color: #d8efe3; text-align: left; padding: 11px 16px; border: none; border-radius: 10px;
-                   font-size: 14px; background: transparent; }}
-QPushButton#nav:hover {{ background: rgba(255,255,255,0.12); }}
-QPushButton#nav:checked {{ background: {GOLD}; color: {GREEN_DARK}; font-weight: bold; }}
-QFrame#header {{ background: white; border-bottom: 1px solid #e1e8e3; }}
-QLabel#pageTitle {{ font-size: 20px; font-weight: bold; color: {GREEN_DARK}; }}
-QFrame#card {{ background: white; border: 1px solid #e1e8e3; border-radius: 12px; }}
-QFrame#hero {{ border-radius: 16px;
-               background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {GREEN_DARK}, stop:1 {GREEN}); }}
-QLabel#heroTitle {{ color: white; font-size: 26px; font-weight: bold; background: transparent; }}
-QLabel#heroSub {{ color: #dff3e8; font-size: 13px; background: transparent; }}
-QLabel#cardTitle {{ font-size: 15px; font-weight: bold; color: {GREEN_DARK}; }}
-QLabel#stat {{ font-size: 24px; font-weight: bold; color: {GREEN}; }}
-QLabel#statCap {{ color: #6b7d73; font-size: 11px; }}
-QLabel#note {{ color: #6b7d73; }}
-QPushButton#primary {{ background: {GREEN}; color: white; border: none; border-radius: 8px; padding: 9px 18px;
-                       font-weight: bold; }}
-QPushButton#primary:hover {{ background: #25834b; }}
-QPushButton#primary:disabled {{ background: #a9c9b6; }}
-QPushButton#secondary {{ background: #e8f3ec; color: {GREEN_DARK}; border: 1px solid #bcd8c7;
-                         border-radius: 8px; padding: 8px 16px; }}
-QPushButton#secondary:hover {{ background: #d8ecdf; }}
-QTableView, QTableWidget {{ background: white; alternate-background-color: #f6faf7; gridline-color: #e6ece8;
-                            selection-background-color: #cfe9d9; selection-color: {GREEN_DARK};
-                            border: 1px solid #e1e8e3; border-radius: 6px; }}
-QHeaderView::section {{ background: {GREEN_DARK}; color: white; padding: 6px; border: none; font-weight: bold; }}
-QTabWidget::pane {{ border: 1px solid #e1e8e3; border-radius: 8px; background: white; top: -1px; }}
-QTabBar::tab {{ padding: 8px 16px; background: #e8f3ec; border-top-left-radius: 8px; border-top-right-radius: 8px;
-                margin-right: 2px; }}
-QTabBar::tab:selected {{ background: {GREEN}; color: white; }}
-QProgressBar {{ border: none; background: #dfe9e3; border-radius: 6px; text-align: center; height: 14px; }}
-QProgressBar::chunk {{ background: {GREEN}; border-radius: 6px; }}
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ padding: 5px 8px; border: 1px solid #c9d8ce; border-radius: 6px;
-                                                  background: white; min-height: 20px; }}
-QListWidget {{ border: 1px solid #c9d8ce; border-radius: 6px; background: white; }}
-QTextEdit {{ border: 1px solid #c9d8ce; border-radius: 6px; background: white; }}
-QStatusBar {{ background: white; border-top: 1px solid #e1e8e3; }}
-"""
-
-
-# ----------------------------------------------------------------------------- small widgets / helpers
-class Card(QFrame):
-    def __init__(self, title=None, shadow=False):
-        super().__init__()
-        self.setObjectName("card")
-        self.lay = QVBoxLayout(self)
-        self.lay.setContentsMargins(16, 14, 16, 14)
-        self.lay.setSpacing(10)
-        if title:
-            t = QLabel(title)
-            t.setObjectName("cardTitle")
-            self.lay.addWidget(t)
-        if shadow:
-            sh = QGraphicsDropShadowEffect(self)
-            sh.setBlurRadius(18)
-            sh.setOffset(0, 2)
-            sh.setColor(QColor(0, 0, 0, 45))
-            self.setGraphicsEffect(sh)
-
-
-def btn(text, kind="primary", slot=None):
-    b = QPushButton(text)
-    b.setObjectName(kind)
-    b.setCursor(Qt.PointingHandCursor)
-    if slot:
-        b.clicked.connect(slot)
-    return b
-
-
-def note(text):
-    l = QLabel(text)
-    l.setObjectName("note")
-    l.setWordWrap(True)
-    return l
-
-
-class PandasModel(QAbstractTableModel):
-    def __init__(self, df=None):
-        super().__init__()
-        self.df = df if df is not None else pd.DataFrame()
-
-    def rowCount(self, parent=QModelIndex()):
-        return len(self.df)
-
-    def columnCount(self, parent=QModelIndex()):
-        return self.df.shape[1]
-
-    def data(self, index, role=Qt.DisplayRole):
-        if not index.isValid():
-            return None
-        if role == Qt.DisplayRole:
-            v = self.df.iat[index.row(), index.column()]
-            if isinstance(v, (float, np.floating)):
-                return "" if np.isnan(v) else f"{v:.4g}" if abs(v) < 1e5 else f"{v:,.1f}"
-            return "" if v is None else str(v)
-        if role == Qt.TextAlignmentRole and pd.api.types.is_numeric_dtype(self.df.iloc[:, index.column()]):
-            return int(Qt.AlignRight | Qt.AlignVCenter)
-        return None
-
-    def headerData(self, section, orientation, role=Qt.DisplayRole):
-        if role == Qt.DisplayRole:
-            return str(self.df.columns[section]) if orientation == Qt.Horizontal else str(section + 1)
-        return None
-
-
-def make_table(min_h=220):
-    t = QTableView()
-    t.setAlternatingRowColors(True)
-    t.setSelectionBehavior(QAbstractItemView.SelectRows)
-    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
-    t.setMinimumHeight(min_h)
-    t.verticalHeader().setDefaultSectionSize(26)
-    return t
-
-
-def set_table(view, df, max_rows=3000):
-    df = df.head(max_rows) if df is not None else pd.DataFrame()
-    view.setModel(PandasModel(df.reset_index(drop=True)))
-    view.resizeColumnsToContents()
-    for c in range(view.model().columnCount()):
-        if view.columnWidth(c) > 320:
-            view.setColumnWidth(c, 320)
-
-
-def fill_widget_table(tw, df, check_col=None):
-    tw.setRowCount(0)
-    tw.setColumnCount(len(df.columns))
-    tw.setHorizontalHeaderLabels([str(c) for c in df.columns])
-    tw.setRowCount(len(df))
-    for r in range(len(df)):
-        for c, col in enumerate(df.columns):
-            v = df.iat[r, c]
-            if col == check_col:
-                it = QTableWidgetItem()
-                it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-                it.setCheckState(Qt.Checked if bool(v) else Qt.Unchecked)
-            else:
-                if v is None or (isinstance(v, float) and np.isnan(v)):
-                    txt = ""
-                elif isinstance(v, (float, np.floating)):
-                    txt = f"{v:.6g}"
-                else:
-                    txt = str(v)
-                it = QTableWidgetItem(txt)
-            tw.setItem(r, c, it)
-    tw.resizeColumnsToContents()
-    for c in range(tw.columnCount()):
-        if tw.columnWidth(c) > 320:
-            tw.setColumnWidth(c, 320)
-
-
-def widget_table_to_df(tw, cols, check_col=None):
-    rows = []
-    for r in range(tw.rowCount()):
-        row = {}
-        for c, col in enumerate(cols):
-            it = tw.item(r, c)
-            if col == check_col:
-                row[col] = it is not None and it.checkState() == Qt.Checked
-            else:
-                t = it.text().strip() if it is not None else ""
-                row[col] = t if t != "" else None
-        rows.append(row)
-    return pd.DataFrame(rows, columns=cols)
-
-
-def add_blank_row(tw, check_col=None, cols=None):
-    r = tw.rowCount()
-    tw.insertRow(r)
-    for c in range(tw.columnCount()):
-        it = QTableWidgetItem("")
-        if cols and cols[c] == check_col:
-            it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-            it.setCheckState(Qt.Checked)
-        tw.setItem(r, c, it)
-
-
-def delete_selected_rows(tw):
-    for r in sorted({i.row() for i in tw.selectedIndexes()}, reverse=True):
-        tw.removeRow(r)
-
-
-class MplCanvas(FigureCanvasQTAgg):
-    def __init__(self, w=6, h=4):
-        self.fig = Figure(figsize=(w, h), tight_layout=True)
-        super().__init__(self.fig)
-        self.setMinimumHeight(300)
-
-
-def fill_combo(cb, items, current=None, none_opt=False):
-    cb.blockSignals(True)
-    cb.clear()
-    items = [str(i) for i in items]
-    if none_opt:
-        items = ["(none)"] + items
-    cb.addItems(items)
-    if current is not None and str(current) in items:
-        cb.setCurrentText(str(current))
-    cb.blockSignals(False)
-
-
-class Worker(QThread):
-    done = pyqtSignal(object)
-    failed = pyqtSignal(str)
-    progress = pyqtSignal(float, str)
-
-    def __init__(self, fn, callback):
-        super().__init__()
-        self.fn, self.callback = fn, callback
-
-    def run(self):
-        try:
-            self.done.emit(self.fn(lambda f, m="": self.progress.emit(float(f), str(m))))
-        except Exception:
-            self.failed.emit(traceback.format_exc())
-
-
-class CCEDialog(QDialog):
-    def __init__(self, cols, levels, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("CCE file columns")
-        f = QFormLayout(self)
-        self.n, self.y, self.v, self.l = QComboBox(), QComboBox(), QComboBox(), QComboBox()
-        for cb, items in ((self.n, cols), (self.y, cols), (self.v, cols), (self.l, levels)):
-            cb.addItems([str(i) for i in items])
-        f.addRow("Name column", self.n)
-        f.addRow("Year column", self.y)
-        f.addRow("CCE yield column", self.v)
-        f.addRow("Matches data level", self.l)
-        f.addRow(note("CCE yield must be in the same unit as the input file."))
-        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        f.addRow(bb)
-
-    def values(self):
-        return dict(name=self.n.currentText(), year=self.y.currentText(), yld=self.v.currentText(),
-                    level=self.l.currentText())
-
-
-EV_COLS = ["use", "year", "region", "level", "damage_pct", "basis", "stated_yield", "source", "url", "snippet"]
-PAGES = ["Home", "1  Data", "2  Prepare", "3  Train", "4  Ground evidence", "5  Predictions", "6  Maps"]
-ICONS = ["🏠", "📂", "🧪", "🤖", "📰", "📈", "🗺"]
-
-
-# ----------------------------------------------------------------------------- main window
-class Portal(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Crop Yield Predictor - Technology Based Yield Estimation")
-        self.resize(1360, 860)
-        self.raw = None
-        self.det = None
-        self.P = None          # prepared data
-        self.T = None          # training results
-        self.final = None
-        self.cce_cfg = None
-        self.cce_df = None
-        self.gdf = None
-        self._workers = []
-
-        root = QWidget()
-        self.setCentralWidget(root)
-        h = QHBoxLayout(root)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(0)
-        h.addWidget(self._build_sidebar())
-        right = QVBoxLayout()
-        right.setSpacing(0)
-        h.addLayout(right, 1)
-        right.addWidget(self._build_header())
-        self.stack = QStackedWidget()
-        right.addWidget(self.stack, 1)
-
-        self.pbar = QProgressBar()
-        self.pbar.setFixedWidth(260)
-        self.pbar.setVisible(False)
-        self.statusBar().addPermanentWidget(self.pbar)
-        self.statusBar().showMessage("Ready. Open an input file on page 1.")
-
-        for builder in (self.build_home, self.build_data, self.build_prepare, self.build_train,
-                        self.build_ground, self.build_predict, self.build_maps):
-            self.stack.addWidget(builder())
-        self.go(0)
-
-    # ---- chrome
-    def _build_sidebar(self):
-        sb = QFrame()
-        sb.setObjectName("sidebar")
-        sb.setFixedWidth(250)
-        v = QVBoxLayout(sb)
-        v.setContentsMargins(14, 22, 14, 14)
-        v.setSpacing(4)
-        b = QLabel("🌾 Yield Predictor")
-        b.setObjectName("brand")
-        s = QLabel("AI / ML crop yield portal")
-        s.setObjectName("brandSub")
-        v.addWidget(b)
-        v.addWidget(s)
-        v.addSpacing(18)
-        self.nav = QButtonGroup(self)
-        self.nav_btns = []
-        for i, (ic, name) in enumerate(zip(ICONS, PAGES)):
-            nb = QPushButton(f"{ic}   {name}")
-            nb.setObjectName("nav")
-            nb.setCheckable(True)
-            nb.setCursor(Qt.PointingHandCursor)
-            nb.clicked.connect(lambda _=False, k=i: self.go(k))
-            self.nav.addButton(nb)
-            self.nav_btns.append(nb)
-            v.addWidget(nb)
-        v.addStretch(1)
-        f = QLabel("💻 Developed by Ashish Selokar\n📧 ashish111.selokar@gmail.com\n"
-                   "Version 2.0 | Powered by Agricose\nLast Updated: 2026")
-        f.setObjectName("sideFoot")
-        f.setWordWrap(True)
-        v.addWidget(f)
-        return sb
-
-    def _build_header(self):
-        hd = QFrame()
-        hd.setObjectName("header")
-        hd.setFixedHeight(62)
-        l = QHBoxLayout(hd)
-        l.setContentsMargins(24, 0, 24, 0)
-        self.title = QLabel("Home")
-        self.title.setObjectName("pageTitle")
-        l.addWidget(self.title)
-        l.addStretch(1)
-        self.lbl_engine = QLabel(f"PyTorch: {'available' if HAS_TORCH else 'not installed'}")
-        self.lbl_engine.setObjectName("note")
-        l.addWidget(self.lbl_engine)
-        return hd
-
-    def page_shell(self):
-        w = QWidget()
-        w.setObjectName("page")
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(24, 20, 24, 20)
-        lay.setSpacing(16)
-        sc = QScrollArea()
-        sc.setWidgetResizable(True)
-        sc.setFrameShape(QFrame.NoFrame)
-        sc.setWidget(w)
-        return sc, lay
-
-    def go(self, i):
-        self.stack.setCurrentIndex(i)
-        self.nav_btns[i].setChecked(True)
-        self.title.setText(PAGES[i].strip())
-        if i == 0:
-            self.refresh_home()
-
-    def run_bg(self, fn, callback, msg="Working ..."):
-        w = Worker(fn, callback)
-        self._workers.append(w)
-        w.progress.connect(self._on_progress)
-        w.done.connect(self._on_done)
-        w.failed.connect(self._on_failed)
-        self.pbar.setValue(0)
-        self.pbar.setVisible(True)
-        self.statusBar().showMessage(msg)
-        QApplication.setOverrideCursor(Qt.BusyCursor)
-        w.start()
-
-    def _on_progress(self, f, m):
-        self.pbar.setValue(int(max(0, min(1, f)) * 100))
-        if m:
-            self.statusBar().showMessage(m)
-
-    def _end_worker(self, w):
-        QApplication.restoreOverrideCursor()
-        self.pbar.setVisible(False)
-        if w in self._workers:
-            self._workers.remove(w)
-
-    def _on_done(self, res):
-        w = self.sender()
-        self._end_worker(w)
-        self.statusBar().showMessage("Done.", 5000)
-        try:
-            w.callback(res)
-        except Exception:
-            QMessageBox.critical(self, "Error", traceback.format_exc()[-1800:])
-
-    def _on_failed(self, tb):
-        self._end_worker(self.sender())
-        self.statusBar().showMessage("Failed.", 5000)
-        QMessageBox.critical(self, "Error", tb[-1800:])
-
-    def warn(self, msg):
-        QMessageBox.warning(self, "Please check", msg)
-
-    # ---- config from page 1
-    def cfg(self):
-        if self.raw is None:
-            raise ValueError("Open an input file first (page 1 Data).")
-        levels = {l: cb.currentText() for l, cb in self.cb_levels.items() if cb.currentText() not in ("", "(none)")}
-        if not levels:
-            raise ValueError("Select at least one name column (circle / taluka / district / cluster).")
-        feats = [self.lst_feats.item(i).text() for i in range(self.lst_feats.count())
-                 if self.lst_feats.item(i).checkState() == Qt.Checked]
-        if not feats:
-            raise ValueError("Tick at least one input parameter.")
-        return dict(year=self.cb_year.currentText(), yld=self.cb_yield.currentText(), levels=levels,
-                    group=self.cb_group.currentText(), feats=feats, crop=self.ed_crop.text().strip() or "Paddy",
-                    unit=self.cb_unit.currentText(), pred_to=self.sp_pred.value())
-
-    # ========================================================================= HOME
-    def build_home(self):
-        sc, lay = self.page_shell()
-        hero = QFrame()
-        hero.setObjectName("hero")
-        hl = QVBoxLayout(hero)
-        hl.setContentsMargins(28, 24, 28, 24)
-        t = QLabel("Technology Based Yield Estimation")
-        t.setObjectName("heroTitle")
-        s = QLabel("Satellite + rainfall parameters  ->  machine learning and PyTorch deep learning  ->  "
-                   "ground-truth (news, reports, CCE)  ->  predicted yield and maps")
-        s.setObjectName("heroSub")
-        s.setWordWrap(True)
-        hl.addWidget(t)
-        hl.addWidget(s)
-        lay.addWidget(hero)
-        grid = QGridLayout()
-        grid.setSpacing(14)
-        self.chips = {}
-        steps = [("📂 Data", "Open the Excel / CSV, check the column mapping.", 1),
-                 ("🧪 Prepare", "Fill gaps, engineer features, view correlations.", 2),
-                 ("🤖 Train", "Validate many models year by year, build the ensemble.", 3),
-                 ("📰 Ground evidence", "News, damage reports, CCE yield, renamed places.", 4),
-                 ("📈 Predictions", "Final yield, uncertainty band, Excel export.", 5),
-                 ("🗺 Maps", "Colour any parameter or yield on your boundary file.", 6)]
-        for k, (name, desc, page) in enumerate(steps):
-            c = Card(shadow=True)
-            tt = QLabel(name)
-            tt.setObjectName("cardTitle")
-            st = QLabel("-")
-            st.setObjectName("stat")
-            self.chips[page] = st
-            c.lay.addWidget(tt)
-            c.lay.addWidget(note(desc))
-            c.lay.addWidget(st)
-            c.lay.addWidget(btn("Open", "secondary", lambda _=False, p=page: self.go(p)))
-            grid.addWidget(c, k // 3, k % 3)
-        lay.addLayout(grid)
-        lay.addStretch(1)
-        return sc
-
-    def refresh_home(self):
-        ch = self.chips
-        ch[1].setText("✔ loaded" if self.raw is not None else "not started")
-        ch[2].setText(f"✔ {len(self.P['allf'])} features" if self.P else "not started")
-        ch[3].setText(f"✔ {len(self.T['metrics'])} models" if self.T else "not started")
-        n = len(self.evidence_df()) if hasattr(self, "tbl_ev") else 0
-        ch[4].setText(f"{n} evidence rows")
-        ch[5].setText(f"✔ {len(self.final)} rows" if self.final is not None else "not started")
-        ch[6].setText("✔ boundary loaded" if self.gdf is not None else "not started")
-
-    # ========================================================================= 1 DATA
-    def build_data(self):
-        sc, lay = self.page_shell()
-        c = Card("Input file")
-        row = QHBoxLayout()
-        row.addWidget(btn("Open input file ...", "primary", self.open_input))
-        self.lbl_file = QLabel("No file loaded")
-        row.addWidget(self.lbl_file, 1)
-        c.lay.addLayout(row)
-        g = QGridLayout()
-        g.setHorizontalSpacing(14)
-        self.cb_year, self.cb_yield, self.cb_group = QComboBox(), QComboBox(), QComboBox()
-        self.cb_levels = {l: QComboBox() for l in ("circle", "taluka", "district", "cluster")}
-        self.ed_crop = QLineEdit("Paddy")
-        self.cb_unit = QComboBox()
-        self.cb_unit.addItems(["kg/ha", "q/ha", "t/ha"])
-        self.sp_pred = QSpinBox()
-        self.sp_pred.setRange(2000, 2100)
-        self.sp_pred.setValue(dt.date.today().year)
-        cells = [("Year column", self.cb_year), ("Yield column", self.cb_yield),
-                 ("Cluster-wise grouping column", self.cb_group), ("Crop", self.ed_crop),
-                 ("Circle column", self.cb_levels["circle"]), ("Taluka column", self.cb_levels["taluka"]),
-                 ("District column", self.cb_levels["district"]), ("Cluster column", self.cb_levels["cluster"]),
-                 ("Yield unit", self.cb_unit), ("Predict up to year", self.sp_pred)]
-        for i, (lab, w) in enumerate(cells):
-            g.addWidget(QLabel(lab), (i // 4) * 2, i % 4)
-            g.addWidget(w, (i // 4) * 2 + 1, i % 4)
-        c.lay.addLayout(g)
-        for cb in [self.cb_year, self.cb_yield, *self.cb_levels.values()]:
-            cb.currentIndexChanged.connect(self.refresh_summary)
-        self.sp_pred.valueChanged.connect(self.refresh_summary)
-        lay.addWidget(c)
-
-        c2 = Card("Input parameters (tick the ones to use)")
-        self.lst_feats = QListWidget()
-        self.lst_feats.setMaximumHeight(170)
-        c2.lay.addWidget(self.lst_feats)
-        lay.addWidget(c2)
-
-        self.stats = {}
-        sr = QHBoxLayout()
-        for key, cap in (("rows", "rows in file"), ("labelled", "years with yield"), ("last", "last year with yield"),
-                         ("topred", "rows to predict")):
-            sc_ = Card(shadow=True)
-            v = QLabel("-")
-            v.setObjectName("stat")
-            cp = QLabel(cap)
-            cp.setObjectName("statCap")
-            sc_.lay.addWidget(v)
-            sc_.lay.addWidget(cp)
-            self.stats[key] = v
-            sr.addWidget(sc_)
-        lay.addLayout(sr)
-        self.lbl_summary = note("")
-        lay.addWidget(self.lbl_summary)
-        c3 = Card("Preview")
-        self.tbl_preview = make_table(260)
-        c3.lay.addWidget(self.tbl_preview)
-        lay.addWidget(c3)
-        lay.addStretch(1)
-        return sc
-
-    def open_input(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open input file", "", "Data files (*.xlsx *.xls *.csv)")
-        if not path:
-            return
-        try:
-            if path.lower().endswith(".csv"):
-                df = pd.read_csv(path)
-            else:
-                sheets = pd.ExcelFile(path).sheet_names
-                sh = sheets[0]
-                if len(sheets) > 1:
-                    sh, ok = QInputDialog.getItem(self, "Sheet", "Choose sheet", sheets, 0, False)
-                    if not ok:
-                        return
-                df = pd.read_excel(path, sheet_name=sh)
-        except Exception as e:
-            self.warn(f"Could not read the file:\n{e}")
-            return
-        df.columns = [str(c).strip() for c in df.columns]
-        self.raw, self.det = df, yc.detect_columns(df)
-        self.P = self.T = self.final = None
-        d, cols = self.det, list(df.columns)
-        self.lbl_file.setText(f"{os.path.basename(path)}   ({len(df):,} rows, {len(cols)} columns)")
-        fill_combo(self.cb_year, cols, d["year"])
-        fill_combo(self.cb_yield, cols, d["yield_"])
-        for l, cb in self.cb_levels.items():
-            fill_combo(cb, cols, d["levels"].get(l), none_opt=True)
-        finest = next((d["levels"][l] for l in ("circle", "taluka", "district", "cluster") if l in d["levels"]), cols[0])
-        fill_combo(self.cb_group, cols, finest)
-        self.lst_feats.clear()
-        for c in cols:
-            if c in (self.cb_year.currentText(), self.cb_yield.currentText()):
-                continue
-            it = QListWidgetItem(c)
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            it.setCheckState(Qt.Checked if c in d["features"] else Qt.Unchecked)
-            self.lst_feats.addItem(it)
-        set_table(self.tbl_preview, df.head(200))
-        self.refresh_summary()
-        self.statusBar().showMessage("File loaded.", 5000)
-
-    def refresh_summary(self):
-        if self.raw is None:
-            return
-        yr = pd.to_numeric(self.raw[self.cb_year.currentText()], errors="coerce")
-        ys = pd.to_numeric(self.raw[self.cb_yield.currentText()], errors="coerce")
-        lab = sorted(yr[ys.gt(0)].dropna().unique())
-        self.stats["rows"].setText(f"{len(self.raw):,}")
-        self.stats["labelled"].setText(str(len(lab)))
-        if not lab:
-            self.stats["last"].setText("-")
-            self.stats["topred"].setText("0")
-            self.lbl_summary.setText("No yield values found in the selected yield column.")
-            return
-        last = int(max(lab))
-        pt = self.sp_pred.value()
-        n_pred = int(((yr > last) & (yr <= pt)).sum() + ((yr <= last) & ~ys.gt(0)).sum())
-        self.stats["last"].setText(str(last))
-        self.stats["topred"].setText(f"{n_pred:,}")
-        self.lbl_summary.setText(
-            "Rows with a blank Yield (later years) are predicted. " +
-            ("" if n_pred else "No rows to predict: add rows for later years with their parameter values and blank Yield."))
-
-    # ========================================================================= 2 PREPARE
-    def build_prepare(self):
-        sc, lay = self.page_shell()
-        c = Card("Gap filling and feature engineering")
-        g = QHBoxLayout()
-        self.sp_maxmiss = QDoubleSpinBox()
-        self.sp_maxmiss.setRange(0.1, 0.95)
-        self.sp_maxmiss.setSingleStep(0.05)
-        self.sp_maxmiss.setValue(0.6)
-        self.ck_auto = QCheckBox("Auto-select best gap-filling model")
-        self.ck_auto.setChecked(True)
-        self.ck_hist = QCheckBox("Use previous-year yield features")
-        self.ck_hist.setChecked(True)
-        self.ck_sq = QCheckBox("Add squared terms")
-        g.addWidget(QLabel("Drop parameter if missing more than"))
-        g.addWidget(self.sp_maxmiss)
-        for w in (self.ck_auto, self.ck_hist, self.ck_sq):
-            g.addWidget(w)
-        g.addStretch(1)
-        g.addWidget(btn("Run preparation", "primary", self.run_prepare))
-        c.lay.addLayout(g)
-        lay.addWidget(c)
-        self.tabs_prep = QTabWidget()
-        w1 = QWidget()
-        l1 = QVBoxLayout(w1)
-        self.tbl_corr = make_table(240)
-        self.cv_corr = MplCanvas(7, 5)
-        l1.addWidget(note("Within-cluster Pearson shows whether the year-to-year change of a parameter follows "
-                          "the year-to-year change of yield (usually the more honest number)."))
-        l1.addWidget(self.tbl_corr)
-        l1.addWidget(self.cv_corr)
-        self.tabs_prep.addTab(w1, "Correlation")
-        w2 = QWidget()
-        l2 = QVBoxLayout(w2)
-        self.lbl_imp = QLabel("")
-        self.tbl_imp = make_table(160)
-        self.tbl_drop = make_table(120)
-        l2.addWidget(self.lbl_imp)
-        l2.addWidget(self.tbl_imp)
-        l2.addWidget(QLabel("Dropped parameters"))
-        l2.addWidget(self.tbl_drop)
-        self.tabs_prep.addTab(w2, "Gap filling")
-        self.txt_eng = QTextEdit()
-        self.txt_eng.setReadOnly(True)
-        self.tabs_prep.addTab(self.txt_eng, "Engineered features")
-        w4 = QWidget()
-        l4 = QVBoxLayout(w4)
-        l4.addWidget(note("Untick weak features before training (default: weak ones are unticked)."))
-        self.lst_keep = QListWidget()
-        l4.addWidget(self.lst_keep)
-        l4.addWidget(QLabel("Near-duplicate features (|r| >= 0.95)"))
-        self.tbl_dup = make_table(120)
-        l4.addWidget(self.tbl_dup)
-        self.tabs_prep.addTab(w4, "Features to use")
-        self.tabs_prep.setMinimumHeight(620)
-        lay.addWidget(self.tabs_prep)
-        lay.addStretch(1)
-        return sc
-
-    def run_prepare(self):
-        try:
-            cf = self.cfg()
-        except ValueError as e:
-            return self.warn(str(e))
-        raw, mm = self.raw.copy(), self.sp_maxmiss.value()
-        auto, hist_on, sq = self.ck_auto.isChecked(), self.ck_hist.isChecked(), self.ck_sq.isChecked()
-
-        def job(progress):
-            progress(0.1, "Cleaning ...")
-            d, feats, dropped = yc.clean_frame(raw, cf["year"], cf["yld"], cf["feats"], mm)
-            d = d[d[cf["year"]] <= cf["pred_to"]].reset_index(drop=True)
-            progress(0.3, "Engineering features ...")
-            fe, created = yc.engineer_features(d, feats, cf["group"], sq)
-            hist = []
-            if hist_on:
-                fe, hist = yc.add_history_features(fe, cf["group"], cf["year"], cf["yld"])
-            allf = [c for c in feats + created + hist if fe[c].notna().any()]
-            created = [c for c in created if c in allf]
-            hist = [c for c in hist if c in allf]
-            progress(0.5, "Filling gaps (testing imputers) ...")
-            X, rep, best = yc.auto_impute(fe[allf], auto)
-            filled = fe.copy()
-            filled[allf] = X
-            progress(0.85, "Correlations ...")
-            ct = yc.correlation_table(filled, allf, cf["yld"], cf["group"])
-            cp = yc.collinear_pairs(filled, allf)
-            return dict(df=filled, feats=feats, created=created, hist=hist, allf=allf, dropped=dropped, imp_rep=rep,
-                        best=best, ct=ct, cp=cp, cf=cf)
-
-        self.run_bg(job, self._prepare_done, "Preparing data ...")
-
-    def _prepare_done(self, P):
-        self.P, self.T, self.final = P, None, None
-        fill_combo(self.cb_newslvl, list(P["cf"]["levels"]), "district")
-        self.lbl_imp.setText(f"<b>Gap-filling model used:</b> {P['best']}")
-        set_table(self.tbl_imp, P["imp_rep"])
-        set_table(self.tbl_drop, P["dropped"])
-        set_table(self.tbl_corr, P["ct"])
-        set_table(self.tbl_dup, P["cp"])
-        self.txt_eng.setPlainText(f"{len(P['created'])} engineered features:\n\n" + "\n".join(P["created"]) +
-                                  ("\n\nHistory features:\n" + "\n".join(P["hist"]) if P["hist"] else ""))
-        top = P["ct"].head(20).iloc[::-1]
-        fig = self.cv_corr.fig
-        fig.clear()
-        ax = fig.add_subplot(111)
-        yy = np.arange(len(top))
-        ax.barh(yy - 0.2, top["Pearson"], 0.4, label="Pearson", color=GREEN)
-        ax.barh(yy + 0.2, top["Within_cluster_Pearson"], 0.4, label="Within-cluster", color=GOLD)
-        ax.set_yticks(yy)
-        ax.set_yticklabels(top["Feature"], fontsize=8)
-        ax.axvline(0, color="grey", lw=0.8)
-        ax.set_title("Correlation with yield (top 20)")
-        ax.legend()
-        self.cv_corr.draw()
-        self.lst_keep.clear()
-        keep = set(P["ct"].loc[P["ct"]["Suggestion"] == "keep", "Feature"])
-        for f in P["allf"]:
-            it = QListWidgetItem(f)
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            it.setCheckState(Qt.Checked if f in keep else Qt.Unchecked)
-            self.lst_keep.addItem(it)
-        self.refresh_home()
-
-    # ========================================================================= 3 TRAIN
-    def build_train(self):
-        sc, lay = self.page_shell()
-        c = Card("Models and validation (leave-one-year-out)")
-        r1 = QHBoxLayout()
-        self.ck_torch = QCheckBox("Include PyTorch models (MLP, CNN1D, LSTM, GRU)")
-        self.ck_torch.setEnabled(HAS_TORCH)
-        self.ck_torch.setChecked(HAS_TORCH)
-        self.ck_tf = QCheckBox("Include TensorFlow models")
-        self.ck_tf.setEnabled(HAS_TF)
-        self.ck_light = QCheckBox("Light mode (faster)")
-        for w in (self.ck_torch, self.ck_tf, self.ck_light):
-            w.stateChanged.connect(self.fill_model_list)
-            r1.addWidget(w)
-        r1.addStretch(1)
-        c.lay.addLayout(r1)
-        self.lst_models = QListWidget()
-        self.lst_models.setMaximumHeight(190)
-        c.lay.addWidget(self.lst_models)
-        r2 = QHBoxLayout()
-        self.sp_topk = QSpinBox()
-        self.sp_topk.setRange(1, 12)
-        self.sp_topk.setValue(5)
-        self.sp_half = QSpinBox()
-        self.sp_half.setRange(0, 10)
-        self.sp_half.setValue(3)
-        self.ck_cw = QCheckBox("Cluster-wise weights")
-        self.ck_cw.setChecked(True)
-        r2.addWidget(QLabel("Ensemble uses best N models"))
-        r2.addWidget(self.sp_topk)
-        r2.addWidget(QLabel("Recency half-life (years, 0 = off)"))
-        r2.addWidget(self.sp_half)
-        r2.addWidget(self.ck_cw)
-        r2.addStretch(1)
-        r2.addWidget(btn("Train models", "primary", self.run_train))
-        c.lay.addLayout(r2)
-        lay.addWidget(c)
-        self.lbl_train = QLabel("")
-        self.lbl_train.setWordWrap(True)
-        lay.addWidget(self.lbl_train)
-        self.tabs_train = QTabWidget()
-        self.tbl_met = make_table(240)
-        self.tabs_train.addTab(self.tbl_met, "Validation by model")
-        w2 = QWidget()
-        l2 = QVBoxLayout(w2)
-        self.cv_sc = MplCanvas(6, 4.5)
-        self.tbl_year = make_table(150)
-        l2.addWidget(self.cv_sc)
-        l2.addWidget(QLabel("Ensemble accuracy per held-out year (the last labelled year is a true forward test)"))
-        l2.addWidget(self.tbl_year)
-        self.tabs_train.addTab(w2, "Ensemble")
-        self.tbl_fi = make_table(240)
-        self.tabs_train.addTab(self.tbl_fi, "Feature importance")
-        self.tabs_train.setMinimumHeight(560)
-        lay.addWidget(self.tabs_train)
-        lay.addStretch(1)
-        self.fill_model_list()
-        return sc
-
-    def fill_model_list(self):
-        facs = yc.available_models(self.ck_tf.isChecked(), light=self.ck_light.isChecked(),
-                                   include_torch=self.ck_torch.isChecked())
-        self.lst_models.clear()
-        for k in facs:
-            it = QListWidgetItem(k)
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            heavy = "Keras" in k or ("PyTorch" in k and not k.startswith("MLP"))
-            it.setCheckState(Qt.Unchecked if heavy else Qt.Checked)
-            self.lst_models.addItem(it)
-
-    def run_train(self):
-        if not self.P:
-            return self.warn("Run preparation first (page 2).")
-        P = self.P
-        chosen = [self.lst_models.item(i).text() for i in range(self.lst_models.count())
-                  if self.lst_models.item(i).checkState() == Qt.Checked]
-        feats_use = [self.lst_keep.item(i).text() for i in range(self.lst_keep.count())
-                     if self.lst_keep.item(i).checkState() == Qt.Checked] or P["allf"]
-        if not chosen:
-            return self.warn("Tick at least one model.")
-        facs_all = yc.available_models(self.ck_tf.isChecked(), light=self.ck_light.isChecked(),
-                                       include_torch=self.ck_torch.isChecked())
-        top_k, half, cw, cf = self.sp_topk.value(), self.sp_half.value(), self.ck_cw.isChecked(), P["cf"]
-
-        def job(progress):
-            df = P["df"]
-            lab = df[df[cf["yld"]].notna()].reset_index(drop=True)
-            new = df[df[cf["yld"]].isna() & (df[cf["year"]] <= cf["pred_to"])].reset_index(drop=True)
-            w = yc.make_sample_weights(lab, cf["group"], cf["year"], cf["yld"], half or None, cw)
-            facs = {k: facs_all[k] for k in chosen}
-            yv = lab[cf["yld"]].values
-            oof, errs = yc.cross_validate(facs, lab[feats_use], yv, lab[cf["year"]].values, w, progress=progress)
-            if not oof:
-                raise ValueError(f"All models failed: {errs}")
-            met = yc.metrics_table(oof, yv)
-            wts = yc.ensemble_weights(met, top_k)
-            ens_oof = sum(wts[n] * oof[n] for n in wts)
-            progress(0.95, "Final fit on all labelled years ...")
-            preds, ens, _ = yc.fit_and_predict(facs, wts, lab[feats_use], yv, new[feats_use], w) if len(new) else (
-                {}, np.array([]), {})
-            imp = yc.feature_importance(lab[feats_use], yv, w)
-            rmse = float(np.sqrt(np.mean((ens_oof - yv) ** 2)))
-            r2 = 1 - ((ens_oof - yv) ** 2).sum() / ((yv - yv.mean()) ** 2).sum()
-            rows = []
-            for y_, g in pd.DataFrame({"Year": lab[cf["year"]], "obs": yv, "pred": ens_oof}).groupby("Year"):
-                ss = ((g.obs - g.obs.mean()) ** 2).sum()
-                rows.append(dict(Year=y_, n=len(g), RMSE=float(np.sqrt(np.mean((g.pred - g.obs) ** 2))),
-                                 R2=np.nan if len(g) < 3 else float(1 - ((g.pred - g.obs) ** 2).sum() / max(ss, 1e-9))))
-            return dict(metrics=met, weights=wts, errs=errs, ens_oof=ens_oof, lab=lab, new=new, preds=preds,
-                        ens=ens, imp=imp, rmse=rmse, r2=float(r2), by_year=pd.DataFrame(rows), feats=feats_use)
-
-        self.run_bg(job, self._train_done, "Training and validating models ...")
-
-    def _train_done(self, T):
-        self.T, self.final = T, None
-        cf = self.P["cf"]
-        txt = (f"<b>Ensemble out-of-year R2 = {T['r2']:.3f}, RMSE = {T['rmse']:.1f} {cf['unit']}</b><br>"
-               "Weights: " + ", ".join(f"{k} {v:.2f}" for k, v in T["weights"].items()))
-        if T["errs"]:
-            txt += f"<br><span style='color:#b3261e'>Models that failed: {T['errs']}</span>"
-        self.lbl_train.setText(txt)
-        set_table(self.tbl_met, T["metrics"])
-        set_table(self.tbl_year, T["by_year"])
-        set_table(self.tbl_fi, T["imp"])
-        yv = T["lab"][cf["yld"]].values
-        fig = self.cv_sc.fig
-        fig.clear()
-        ax = fig.add_subplot(111)
-        ax.scatter(yv, T["ens_oof"], s=10, alpha=0.5, color=GREEN)
-        lo, hi = float(min(yv.min(), T["ens_oof"].min())), float(max(yv.max(), T["ens_oof"].max()))
-        ax.plot([lo, hi], [lo, hi], color=GOLD, lw=1.5)
-        ax.set_xlabel("Observed yield")
-        ax.set_ylabel("Predicted (out-of-year)")
-        ax.set_title("Ensemble validation")
-        self.cv_sc.draw()
-        self.refresh_home()
-
-    # ========================================================================= 4 GROUND EVIDENCE
-    def build_ground(self):
-        sc, lay = self.page_shell()
-        c1 = Card("Name changes / spellings (old name -> current name)")
-        self.tbl_alias = QTableWidget()
-        self.tbl_alias.setMinimumHeight(200)
-        self.tbl_alias.setAlternatingRowColors(True)
-        fill_widget_table(self.tbl_alias, pd.DataFrame(list(yc.DEFAULT_ALIASES.items()),
-                                                       columns=["old_or_variant", "current_name"]))
-        r = QHBoxLayout()
-        r.addWidget(btn("Add row", "secondary", lambda: add_blank_row(self.tbl_alias)))
-        r.addWidget(btn("Delete selected", "secondary", lambda: delete_selected_rows(self.tbl_alias)))
-        r.addStretch(1)
-        c1.lay.addWidget(self.tbl_alias)
-        c1.lay.addLayout(r)
-        lay.addWidget(c1)
-
-        c2 = Card("Evidence sources")
-        r1 = QHBoxLayout()
-        r1.addWidget(btn("Load damage / drought reports ...", "primary", self.load_reports))
-        self.sp_dflt = QSpinBox()
-        self.sp_dflt.setRange(2000, 2100)
-        self.sp_dflt.setValue(dt.date.today().year)
-        r1.addWidget(QLabel("year to assume if a report has none"))
-        r1.addWidget(self.sp_dflt)
-        r1.addStretch(1)
-        c2.lay.addLayout(r1)
-        r2 = QHBoxLayout()
-        self.cb_newslvl = QComboBox()
-        self.sp_nreg = QSpinBox()
-        self.sp_nreg.setRange(1, 200)
-        self.sp_nreg.setValue(10)
-        r2.addWidget(btn("Fetch news online", "primary", self.fetch_news))
-        r2.addWidget(QLabel("at level"))
-        r2.addWidget(self.cb_newslvl)
-        r2.addWidget(QLabel("for the first N regions"))
-        r2.addWidget(self.sp_nreg)
-        r2.addStretch(1)
-        c2.lay.addLayout(r2)
-        r3 = QHBoxLayout()
-        r3.addWidget(btn("Load CCE yield file ...", "primary", self.load_cce))
-        self.lbl_cce = QLabel("No CCE file loaded")
-        r3.addWidget(self.lbl_cce, 1)
-        c2.lay.addLayout(r3)
-        c2.lay.addWidget(note("Priority: CCE yield > yield stated in news/report > damage % > model only. "
-                              "News reading is a keyword heuristic - review the table below."))
-        lay.addWidget(c2)
-
-        c3 = Card("Evidence table (untick 'use', edit values, add or delete rows)")
-        self.tbl_ev = QTableWidget()
-        self.tbl_ev.setMinimumHeight(300)
-        self.tbl_ev.setAlternatingRowColors(True)
-        fill_widget_table(self.tbl_ev, pd.DataFrame(columns=EV_COLS), "use")
-        r4 = QHBoxLayout()
-        r4.addWidget(btn("Add row", "secondary", lambda: add_blank_row(self.tbl_ev, "use", EV_COLS)))
-        r4.addWidget(btn("Delete selected", "secondary", lambda: delete_selected_rows(self.tbl_ev)))
-        r4.addStretch(1)
-        c3.lay.addWidget(self.tbl_ev)
-        c3.lay.addLayout(r4)
-        lay.addWidget(c3)
-        lay.addStretch(1)
-        return sc
-
-    def aliases(self):
-        df = widget_table_to_df(self.tbl_alias, ["old_or_variant", "current_name"])
-        return {str(a).lower().strip(): str(b).lower().strip() for a, b in zip(df.iloc[:, 0], df.iloc[:, 1])
-                if a and b}
-
-    def evidence_df(self):
-        return widget_table_to_df(self.tbl_ev, EV_COLS, "use")
-
-    def add_evidence(self, rows):
-        if not rows:
-            self.statusBar().showMessage("No evidence found in the sources.", 6000)
-            return
-        cur = self.evidence_df()
-        new = pd.DataFrame(rows)[EV_COLS]
-        df = pd.concat([cur, new], ignore_index=True).drop_duplicates(subset=["year", "region", "level", "snippet"])
-        fill_widget_table(self.tbl_ev, df, "use")
-        self.statusBar().showMessage(f"{len(rows)} evidence rows added.", 6000)
-        self.refresh_home()
-
-    def regions(self):
-        return yc.build_region_list(self.P["df"], self.P["cf"]["levels"], self.aliases())
-
-    def load_reports(self):
-        if not self.P:
-            return self.warn("Run preparation first (page 2).")
-        files, _ = QFileDialog.getOpenFileNames(self, "Reports", "", "Reports (*.docx *.xlsx *.xls *.csv *.txt)")
-        if not files:
-            return
-        cf, al, regs, rows = self.P["cf"], self.aliases(), self.regions(), []
-        for p in files:
-            try:
-                with open(p, "rb") as fh:
-                    rows += yc.read_report_file(os.path.basename(p), fh.read(), regs, [cf["crop"]],
-                                                self.sp_dflt.value(), al, cf["unit"])
-            except Exception as e:
-                self.warn(f"{os.path.basename(p)}: {e}")
-        self.add_evidence(rows)
-
-    def fetch_news(self):
-        if not self.P:
-            return self.warn("Run preparation first (page 2).")
-        P, cf, al = self.P, self.P["cf"], self.aliases()
-        lvl = self.cb_newslvl.currentText()
-        if not lvl:
-            return self.warn("No name level available.")
-        names = sorted(P["df"][cf["levels"][lvl]].dropna().astype(str).unique())[: self.sp_nreg.value()]
-        d = P["df"]
-        years = sorted(d.loc[d[cf["yld"]].isna() & (d[cf["year"]] <= cf["pred_to"]), cf["year"]].unique())
-        if not years:
-            return self.warn("No prediction years found.")
-        regs = self.regions()
-
-        def job(progress):
-            rows, errs, k, tot = [], [], 0, len(names) * len(years)
-            for n in names:
-                for y in years:
-                    try:
-                        for it in yc.fetch_google_news(n, cf["crop"], int(y)):
-                            rows += yc.analyse_text(it["text"], regs[regs["region"] == n], [cf["crop"]], int(y), al,
-                                                    source=f"{it['source']} ({it['date']})", unit=cf["unit"],
-                                                    url=it["link"], year_hint=int(y))
-                    except Exception as e:
-                        errs.append(f"{n} {y}: {str(e)[:80]}")
-                    k += 1
-                    progress(k / tot, f"News: {n} {y}")
-            return rows, errs
-
-        def done(res):
-            self.add_evidence(res[0])
-            if res[1]:
-                self.warn("Some searches failed (internet?):\n" + "\n".join(res[1][:8]))
-
-        self.run_bg(job, done, "Fetching news ...")
-
-    def load_cce(self):
-        if not self.P:
-            return self.warn("Run preparation first (page 2).")
-        p, _ = QFileDialog.getOpenFileName(self, "CCE file", "", "Data (*.xlsx *.xls *.csv)")
-        if not p:
-            return
-        df = pd.read_csv(p) if p.lower().endswith(".csv") else pd.read_excel(p)
-        df.columns = [str(c).strip() for c in df.columns]
-        dlg = CCEDialog(list(df.columns), list(self.P["cf"]["levels"]), self)
-        if dlg.exec_() == QDialog.Accepted:
-            self.cce_df, self.cce_cfg = df, dlg.values()
-            self.lbl_cce.setText(f"{os.path.basename(p)} ({len(df):,} rows)")
-
-    # ========================================================================= 5 PREDICTIONS
-    def build_predict(self):
-        sc, lay = self.page_shell()
-        c = Card("Ground-truth adjustment")
-        g = QGridLayout()
-        self.sp_strength = QDoubleSpinBox()
-        self.sp_strength.setRange(0, 1)
-        self.sp_strength.setSingleStep(0.1)
-        self.sp_strength.setValue(0.5)
-        self.sp_capneg = QSpinBox()
-        self.sp_capneg.setRange(5, 80)
-        self.sp_capneg.setValue(40)
-        self.sp_cappos = QSpinBox()
-        self.sp_cappos.setRange(0, 15)
-        self.sp_cappos.setValue(5)
-        self.sp_wst = QDoubleSpinBox()
-        self.sp_wst.setRange(0, 1)
-        self.sp_wst.setSingleStep(0.1)
-        self.sp_wst.setValue(0.4)
-        self.sp_wcce = QDoubleSpinBox()
-        self.sp_wcce.setRange(0, 1)
-        self.sp_wcce.setSingleStep(0.1)
-        self.sp_wcce.setValue(0.8)
-        for i, (lab, w) in enumerate([("News damage strength", self.sp_strength), ("Max damage applied (%)", self.sp_capneg),
-                                      ("Max uplift applied (%)", self.sp_cappos), ("Weight: news-stated yield", self.sp_wst),
-                                      ("Weight: CCE yield", self.sp_wcce)]):
-            g.addWidget(QLabel(lab), 0, i)
-            g.addWidget(w, 1, i)
-        c.lay.addLayout(g)
-        c.lay.addWidget(note("Satellite and rainfall inputs already reflect part of a drought, so a strength below 1 "
-                             "avoids double counting."))
-        r = QHBoxLayout()
-        r.addWidget(btn("Compute final yield", "primary", self.compute_final))
-        r.addWidget(btn("Export to Excel ...", "secondary", self.export_excel))
-        r.addStretch(1)
-        c.lay.addLayout(r)
-        lay.addWidget(c)
-        self.lbl_basis = QLabel("")
-        lay.addWidget(self.lbl_basis)
-        c2 = Card("Predicted yield")
-        self.tbl_pred = make_table(300)
-        self.cv_pred = MplCanvas(7, 3.5)
-        c2.lay.addWidget(self.tbl_pred)
-        c2.lay.addWidget(self.cv_pred)
-        lay.addWidget(c2)
-        lay.addStretch(1)
-        return sc
-
-    def compute_final(self):
-        if not self.T:
-            return self.warn("Train the models first (page 3).")
-        T, P = self.T, self.P
-        if len(T["new"]) == 0:
-            return self.warn("No rows to predict. Add later-year rows with blank Yield to the input file.")
-        cf, al = P["cf"], self.aliases()
-        new = T["new"].copy()
-        out = new[list(dict.fromkeys(list(cf["levels"].values()) + [cf["year"]]))].copy()
-        for n, p in T["preds"].items():
-            out[f"Pred ({n})"] = p
-        out["Model ensemble"] = T["ens"]
-        out["Model low (95%)"] = T["ens"] - 1.96 * T["rmse"]
-        out["Model high (95%)"] = T["ens"] + 1.96 * T["rmse"]
-        ag = yc.aggregate_evidence(new, self.evidence_df(), cf["levels"], al, cf["year"],
-                                   self.sp_capneg.value(), self.sp_cappos.value())
-        cce = pd.Series(np.nan, index=new.index)
-        if self.cce_cfg:
-            cc = self.cce_cfg
-            cce = yc.attach_cce(new, self.cce_df, cc["name"], cc["year"], cc["yld"], cf["levels"][cc["level"]], al,
-                                cf["year"])
-        out = pd.concat([out, ag], axis=1)
-        out["CCE_yield"] = cce
-        fin, basis = yc.final_yield(out["Model ensemble"], out["Ground_damage_pct"].astype(float),
-                                    out["Ground_stated_yield"].astype(float), out["CCE_yield"].astype(float),
-                                    self.sp_strength.value(), self.sp_wst.value(), self.sp_wcce.value())
-        out["FINAL predicted yield"] = fin
-        out["Basis"] = basis
-        self.final = out
-        set_table(self.tbl_pred, out)
-        self.lbl_basis.setText("<b>Basis:</b> " + ", ".join(f"{k}: {v}" for k, v in out["Basis"].value_counts().items()))
-        yy = out.groupby(cf["year"])[["Model ensemble", "FINAL predicted yield"]].mean()
-        fig = self.cv_pred.fig
-        fig.clear()
-        ax = fig.add_subplot(111)
-        ax.plot(yy.index, yy["Model ensemble"], marker="o", color=GOLD, label="Model ensemble")
-        ax.plot(yy.index, yy["FINAL predicted yield"], marker="o", color=GREEN, label="Final (with ground evidence)")
-        ax.set_xticks(list(yy.index))
-        ax.set_title("Average predicted yield by year")
-        ax.legend()
-        self.cv_pred.draw()
-        self.refresh_home()
-
-    def export_excel(self):
-        if self.final is None:
-            return self.warn("Compute the final yield first.")
-        p, _ = QFileDialog.getSaveFileName(self, "Save results", "yield_predictions.xlsx", "Excel (*.xlsx)")
-        if not p:
-            return
-        T, P, ev = self.T, self.P, self.evidence_df()
-        with pd.ExcelWriter(p, engine="openpyxl") as xw:
-            self.final.to_excel(xw, sheet_name="Predictions", index=False)
-            T["metrics"].to_excel(xw, sheet_name="Validation", index=False)
-            T["by_year"].to_excel(xw, sheet_name="Validation_by_year", index=False)
-            P["ct"].to_excel(xw, sheet_name="Correlation", index=False)
-            T["imp"].to_excel(xw, sheet_name="Feature_importance", index=False)
-            P["imp_rep"].to_excel(xw, sheet_name="Gap_filling", index=False)
-            pd.DataFrame({"engineered_feature": P["created"] + P["hist"]}).to_excel(
-                xw, sheet_name="Engineered_features", index=False)
-            if len(ev):
-                ev.sort_values(["year", "region"]).to_excel(xw, sheet_name="News_evidence_by_year", index=False)
-        self.statusBar().showMessage(f"Saved {p}", 8000)
-
-    # ========================================================================= 6 MAPS
-    def build_maps(self):
-        sc, lay = self.page_shell()
-        c = Card("Maps (needs geopandas)")
-        r = QHBoxLayout()
-        r.addWidget(btn("Load boundary file (zip shapefile / GeoJSON) ...", "primary", self.load_boundary))
-        self.lbl_bnd = QLabel("No boundary loaded")
-        r.addWidget(self.lbl_bnd, 1)
-        c.lay.addLayout(r)
-        g = QGridLayout()
-        self.cb_gkey, self.cb_dlvl, self.cb_var, self.cb_myear = QComboBox(), QComboBox(), QComboBox(), QComboBox()
-        for i, (lab, w) in enumerate([("Boundary join column", self.cb_gkey), ("Data level to join", self.cb_dlvl),
-                                      ("Variable", self.cb_var), ("Year", self.cb_myear)]):
-            g.addWidget(QLabel(lab), 0, i)
-            g.addWidget(w, 1, i)
-        c.lay.addLayout(g)
-        c.lay.addWidget(btn("Draw map", "primary", self.draw_map))
-        lay.addWidget(c)
-        self.lbl_match = QLabel("")
-        lay.addWidget(self.lbl_match)
-        self.cv_map = MplCanvas(8, 7)
-        self.cv_map.setMinimumHeight(560)
-        lay.addWidget(self.cv_map)
-        lay.addStretch(1)
-        return sc
-
-    def load_boundary(self):
-        if not self.P:
-            return self.warn("Run preparation first (page 2).")
-        p, _ = QFileDialog.getOpenFileName(self, "Boundary", "", "Boundaries (*.zip *.geojson *.json *.gpkg *.shp)")
-        if not p:
-            return
-        try:
-            import geopandas as gpd
-            self.gdf = gpd.read_file(f"zip://{p}" if p.lower().endswith(".zip") else p)
-        except ImportError:
-            return self.warn("geopandas is not installed:  pip install geopandas")
-        except Exception as e:
-            return self.warn(f"Could not read boundary: {e}")
-        P, cf = self.P, self.P["cf"]
-        self.lbl_bnd.setText(f"{os.path.basename(p)} ({len(self.gdf)} polygons)")
-        fill_combo(self.cb_gkey, [c for c in self.gdf.columns if c != "geometry"])
-        fill_combo(self.cb_dlvl, list(cf["levels"]))
-        vars_ = ([] if self.final is None else ["FINAL predicted yield", "Model ensemble"]) + \
-                [c for c in P["allf"] + [cf["yld"]] if c in P["df"]]
-        fill_combo(self.cb_var, vars_)
-        fill_combo(self.cb_myear, sorted(P["df"][cf["year"]].unique().tolist()))
-        self.cb_myear.setCurrentIndex(self.cb_myear.count() - 1)
-        self.refresh_home()
-
-    def draw_map(self):
-        if self.gdf is None:
-            return self.warn("Load a boundary file first.")
-        P, cf, al = self.P, self.P["cf"], self.aliases()
-        lvl, var, yr = self.cb_dlvl.currentText(), self.cb_var.currentText(), int(self.cb_myear.currentText())
-        dkey, gkey = cf["levels"][lvl], self.cb_gkey.currentText()
-        if var in ("FINAL predicted yield", "Model ensemble"):
-            if self.final is None:
-                return self.warn("Compute the final yield first (page 5).")
-            src = self.final
+from sklearn.ensemble import ExtraTreesRegressor, GradientBoostingRegressor, RandomForestRegressor
+from sklearn.experimental import enable_iterative_imputer  # noqa: F401
+from sklearn.feature_selection import mutual_info_regression
+from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
+from sklearn.linear_model import BayesianRidge, ElasticNet, Lasso, Ridge
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import GroupKFold, KFold
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.neural_network import MLPRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVR
+
+warnings.filterwarnings("ignore")
+
+# =============================================================================
+# 1. Column detection / cleaning
+# =============================================================================
+LEVEL_KEYS = {
+    "circle": ["circle", "revenue_circle", "rc_"],
+    "taluka": ["taluka", "tehsil", "tahsil", "block"],
+    "district": ["district", "dist"],
+    "cluster": ["cluster"],
+}
+
+
+def detect_columns(df: pd.DataFrame) -> dict:
+    cols = list(df.columns)
+    low = {c: str(c).lower() for c in cols}
+    year = next((c for c in cols if re.fullmatch(r"(year|yr|crop_?year)", low[c])), None) or next(
+        (c for c in cols if "year" in low[c]), None)
+    yld = next((c for c in cols if "yield" in low[c] and "pred" not in low[c]), None)
+    name_kw = re.compile(r"circle|taluka|tehsil|tahsil|block|district|dist\b|cluster|division|village|name|(^|_)(id|code)($|_)")
+    latlon = re.compile(r"^(lat|latitude|lon|long|longitude|x|y)$")
+    ids = [c for c in cols if c not in (year, yld)
+           and (name_kw.search(low[c]) or not pd.api.types.is_numeric_dtype(df[c]))]
+    feats = [c for c in cols if c not in ids + [year, yld]
+             and pd.api.types.is_numeric_dtype(df[c]) and not latlon.match(low[c])]
+    levels = {}
+    for lvl, keys in LEVEL_KEYS.items():
+        for c in ids:
+            if any(k in low[c] for k in keys) and not re.search(r"(code|id)$", low[c]):
+                levels[lvl] = c
+                break
+    return dict(year=year, yield_=yld, ids=ids, features=feats, levels=levels)
+
+
+def clean_frame(df, year_col, yield_col, feats, max_missing=0.6):
+    d = df.copy()
+    d[year_col] = pd.to_numeric(d[year_col], errors="coerce")
+    d = d[d[year_col].notna()].copy()
+    d[year_col] = d[year_col].astype(int)
+    if yield_col in d:
+        d[yield_col] = pd.to_numeric(d[yield_col], errors="coerce")
+        d.loc[d[yield_col] <= 0, yield_col] = np.nan  # 0 / negative yield = missing, never imputed
+    for c in feats:
+        d[c] = pd.to_numeric(d[c], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    dropped = []
+    keep = []
+    for c in feats:
+        miss = d[c].isna().mean()
+        if miss > max_missing:
+            dropped.append((c, f"{miss:.0%} missing"))
+        elif d[c].nunique(dropna=True) <= 1:
+            dropped.append((c, "constant"))
         else:
-            src = P["df"]
-        dd = src[src[cf["year"]] == yr].groupby(dkey)[var].mean().reset_index()
-        dd["_k"] = dd[dkey].apply(lambda s: yc.norm_name(s, al))
-        g = self.gdf.copy()
-        g["_k"] = g[gkey].apply(lambda s: yc.norm_name(s, al))
-        m = g.merge(dd[["_k", var]], on="_k", how="left")
-        self.lbl_match.setText(f"Matched {int(m[var].notna().sum())} of {len(g)} polygons "
-                               "(add old/new spellings in the name-change table if few match).")
-        fig = self.cv_map.fig
-        fig.clear()
-        ax = fig.add_subplot(111)
-        m.plot(column=var, cmap="RdYlGn", legend=True, ax=ax, edgecolor="grey", linewidth=0.2,
-               missing_kwds=dict(color="lightgrey"))
-        ax.set_axis_off()
-        ax.set_title(f"{var} - {yr}")
-        self.cv_map.draw()
+            keep.append(c)
+    return d.reset_index(drop=True), keep, pd.DataFrame(dropped, columns=["Dropped feature", "Reason"])
 
 
-def main():
-    multiprocessing.freeze_support()
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    app = QApplication(sys.argv)
-    app.setStyleSheet(QSS)
-    app.setFont(QFont("Segoe UI", 10))
-    win = Portal()
-    win.show()
-    sys.exit(app.exec_())
+# =============================================================================
+# 2. Feature engineering
+# =============================================================================
+_STAT = r"(max|mean|min|sum|std|median|avg)"
 
 
-if __name__ == "__main__":
-    main()
+def engineer_features(df, feats, group_col=None, add_squares=False, ref_mask=None):
+    """Label-free feature engineering driven by the column names that are present.
+    If `ref_mask` (boolean Series) is given, baseline means/stds are computed from those rows only."""
+    out = df.copy()
+    created = []
+    low = {c: c.lower() for c in feats}
+    by_low = {v: k for k, v in low.items()}
+    ref = out.loc[ref_mask] if (ref_mask is not None and ref_mask.any()) else out
+
+    def add(name, ser):
+        if name not in out.columns:
+            out[name] = pd.Series(ser, index=out.index).replace([np.inf, -np.inf], np.nan)
+            created.append(name)
+
+    stems = {}
+    for c in feats:
+        m = re.match(rf"^(.*?)[_ ]?{_STAT}$", c, flags=re.I)
+        if m:
+            stems.setdefault(m.group(1), {})[m.group(2).lower()] = c
+    for stem, d in stems.items():
+        if "max" in d and "mean" in d:
+            add(f"{stem}_max_minus_mean", out[d["max"]] - out[d["mean"]])
+            add(f"{stem}_max_over_mean", out[d["max"]] / out[d["mean"]].replace(0, np.nan))
+        if "max" in d and "min" in d:
+            add(f"{stem}_range", out[d["max"]] - out[d["min"]])
+
+    for c in feats:  # SAR cross-polarisation
+        if "vh" in low[c]:
+            tgt = low[c].replace("vh", "vv")
+            if tgt in by_low:
+                vv = by_low[tgt]
+                if ref[c].median() < 0:  # dB values -> difference
+                    add(f"{c}_minus_{vv}", out[c] - out[vv])
+                else:
+                    add(f"{c}_over_{vv}", out[c] / out[vv].replace(0, np.nan))
+
+    def z(col):
+        mu = ref[col].mean()
+        sd = ref[col].std() + 1e-9
+        return (out[col] - mu) / sd
+
+    veg = [c for c in feats if re.search(r"ndvi|evi|fpar|lai", low[c])][:4]
+    rain = [c for c in feats if re.search(r"rain|precip|ppt", low[c])][:2]
+    for v in veg:
+        for r in rain:
+            add(f"{v}_x_{r}", z(v) * z(r))
+
+    for c in feats:  # deviation from the group's own multi-year mean (computed on ref rows)
+        if group_col and group_col in out:
+            grp_means = ref.groupby(group_col, dropna=False)[c].mean()
+            base = out[group_col].map(grp_means).fillna(ref[c].mean())
+            dev = out[c] - base
+        else:
+            dev = out[c] - ref[c].mean()
+        add(f"{c}_dev", dev.fillna(0))
+
+    if add_squares:
+        for c in feats:
+            add(f"{c}_sq", z(c) ** 2)
+    return out, created
+
+
+def add_history_features(df, group_col, year_col, yield_col):
+    """Previous-year yield and expanding mean of earlier yields (never uses the row's own or future yield)."""
+    out = df.sort_values([group_col, year_col], kind="mergesort").copy()
+    g = out.groupby(group_col, dropna=False)[yield_col]
+    out["hist_prev_yield"] = g.transform(lambda s: s.ffill().shift(1))
+    out["hist_mean_yield"] = g.transform(lambda s: s.expanding().mean().shift(1))
+    return out.sort_index(), ["hist_prev_yield", "hist_mean_yield"]
+
+
+# =============================================================================
+# 3. Gap filling
+# =============================================================================
+def _imputers(seed=42, include_rf=True):
+    d = {
+        "Median": SimpleImputer(strategy="median"),
+        "KNN (k=5)": KNNImputer(n_neighbors=5),
+        "Iterative (BayesianRidge)": IterativeImputer(estimator=BayesianRidge(), max_iter=15, random_state=seed),
+    }
+    if include_rf:
+        d["MissForest-like (RandomForest)"] = IterativeImputer(
+            estimator=RandomForestRegressor(n_estimators=40, min_samples_leaf=2, n_jobs=-1, random_state=seed),
+            max_iter=4, random_state=seed)
+    return d
+
+
+def _prep_for_impute(X, bounds=None):
+    """Remove infinities, winsorise extreme values (0.5%-99.5%) and z-score each column.
+    If `bounds` is passed, reuse (lo, hi, mu, sd) fitted on training rows to avoid leakage."""
+    X = X.replace([np.inf, -np.inf], np.nan).astype(float)
+    if bounds is None:
+        lo = X.quantile(0.005)
+        hi = X.quantile(0.995)
+        Xc = X.clip(lower=lo, upper=hi, axis=1)
+        mu = Xc.mean()
+        sd = Xc.std().replace(0, 1).fillna(1)
+        bounds = (lo, hi, mu, sd)
+    else:
+        lo, hi, mu, sd = bounds
+        Xc = X.clip(lower=lo, upper=hi, axis=1)
+    return (Xc - mu) / sd, bounds
+
+
+def evaluate_imputers(X: pd.DataFrame, frac=0.1, seed=42, max_rows=2500):
+    rng = np.random.default_rng(seed)
+    Xp, _ = _prep_for_impute(X)
+    Xs = Xp.sample(min(len(Xp), max_rows), random_state=seed).reset_index(drop=True)
+    arr = Xs.values.astype(float)
+    obs = np.argwhere(~np.isnan(arr))
+    if len(obs) < 10:
+        return pd.DataFrame({"Imputer": ["Median"], "Normalised RMSE (lower = better)": [np.nan]})
+    pick = obs[rng.choice(len(obs), size=max(10, int(frac * len(obs))), replace=False)]
+    truth = arr[pick[:, 0], pick[:, 1]]
+    masked = arr.copy()
+    masked[pick[:, 0], pick[:, 1]] = np.nan
+    rows = []
+    for name, imp in _imputers(seed).items():
+        try:
+            filled = imp.fit_transform(masked)
+            err = filled[pick[:, 0], pick[:, 1]] - truth
+            score = float(np.sqrt(np.mean(err ** 2)))
+            rows.append((name, score if np.isfinite(score) else np.nan))
+        except Exception:
+            rows.append((name, np.nan))
+    rep = pd.DataFrame(rows, columns=["Imputer", "Normalised RMSE (lower = better)"])
+    return rep.sort_values("Normalised RMSE (lower = better)").reset_index(drop=True)
+
+
+def auto_impute(X: pd.DataFrame, auto=True, seed=42, fit_mask=None):
+    """Returns (filled frame, report frame, chosen imputer name).
+    If `fit_mask` is provided, imputer parameters are fitted only on `fit_mask` rows and applied to all rows."""
+    X = X.replace([np.inf, -np.inf], np.nan)
+    if not X.isna().any().any():
+        return X.copy(), pd.DataFrame({"Info": ["No missing values in the selected features"]}), "None needed"
+    empty = [c for c in X.columns if X[c].isna().all()]
+    Xv = X.drop(columns=empty)
+    use_fit = fit_mask if (fit_mask is not None and fit_mask.sum() >= 10) else pd.Series(True, index=Xv.index)
+    Xv_fit = Xv.loc[use_fit]
+
+    if auto:
+        rep = evaluate_imputers(Xv_fit, seed=seed)
+        order = list(rep.dropna().iloc[:, 0])
+    else:
+        rep = pd.DataFrame({"Imputer": ["Iterative (BayesianRidge)"], "Normalised RMSE (lower = better)": [np.nan]})
+        order = ["Iterative (BayesianRidge)", "KNN (k=5)"]
+    order += [n for n in ("Median",) if n not in order]
+
+    Xp_fit, bounds = _prep_for_impute(Xv_fit)
+    Xp_all, _ = _prep_for_impute(Xv, bounds=bounds)
+    _, _, mu, sd = bounds
+
+    best, arr, failed = None, None, []
+    for name in order:
+        try:
+            imp = _imputers(seed)[name]
+            imp.fit(Xp_fit.values)
+            out = imp.transform(Xp_all.values)
+            if out.shape == Xp_all.shape and np.isfinite(out).all():
+                best, arr = name, out
+                break
+            failed.append(name)
+        except Exception:
+            failed.append(name)
+    if arr is None:
+        best = "Median"
+        med = Xp_fit.median().fillna(0)
+        arr = Xp_all.fillna(med).fillna(0).values
+    filled = pd.DataFrame(arr, columns=Xv.columns, index=X.index) * sd + mu
+    for c in empty:
+        filled[c] = 0.0
+    notes = []
+    if empty:
+        notes.append(f"empty columns set to 0: {', '.join(empty)}")
+    if failed:
+        notes.append(f"skipped (failed): {', '.join(failed)}")
+    if notes:
+        rep = pd.concat([rep, pd.DataFrame({"Imputer": ["NOTE: " + "; ".join(notes)],
+                                            "Normalised RMSE (lower = better)": [np.nan]})], ignore_index=True)
+    return filled[list(X.columns)], rep, best
+
+
+# =============================================================================
+# 4. Correlation report
+# =============================================================================
+def correlation_table(df, feats, yield_col, group_col=None, thr=0.10):
+    lab = df[df[yield_col].notna()].copy()
+    y = lab[yield_col]
+    y_dev = y - (lab.groupby(group_col, dropna=False)[yield_col].transform("mean") if group_col else y.mean())
+    Xf = lab[feats].apply(lambda s: s.fillna(s.median()))
+    try:
+        mi = mutual_info_regression(Xf, y, random_state=0)
+    except Exception:
+        mi = np.full(len(feats), np.nan)
+    rows = []
+    for c, m in zip(feats, mi):
+        x_dev = lab[c] - (lab.groupby(group_col, dropna=False)[c].transform("mean") if group_col else lab[c].mean())
+        rows.append(dict(Feature=c,
+                         Pearson=lab[c].corr(y), Spearman=lab[c].corr(y, method="spearman"),
+                         Within_cluster_Pearson=x_dev.corr(y_dev), Mutual_info=m))
+    t = pd.DataFrame(rows)
+    mi_cut = t["Mutual_info"].median()
+    keep = ((t["Pearson"].abs() >= thr) | (t["Within_cluster_Pearson"].abs() >= thr) | (t["Mutual_info"] >= mi_cut))
+    t["Suggestion"] = np.where(keep, "keep", "weak - consider removing")
+    t["_s"] = t[["Pearson", "Spearman", "Within_cluster_Pearson"]].abs().max(axis=1)
+    return t.sort_values("_s", ascending=False).drop(columns="_s").reset_index(drop=True)
+
+
+def collinear_pairs(df, feats, thr=0.95):
+    c = df[feats].corr().abs()
+    pairs = [(a, b, c.loc[a, b]) for i, a in enumerate(feats) for b in feats[i + 1:] if c.loc[a, b] >= thr]
+    return pd.DataFrame(pairs, columns=["Feature A", "Feature B", "|r|"]).sort_values("|r|", ascending=False)
+
+
+# =============================================================================
+# 5. Models, weights, validation, ensemble
+# =============================================================================
+class KerasNet:
+    """Optional deep models (ANN / CNN / CNN-LSTM) with a scikit-learn-like API."""
+
+    def __init__(self, kind="ANN", epochs=150, batch_size=32, seed=42):
+        self.kind, self.epochs, self.batch_size, self.seed = kind, epochs, batch_size, seed
+
+    def _build(self, n):
+        from tensorflow.keras import layers, models
+        if self.kind == "ANN":
+            return models.Sequential([layers.Input((n,)), layers.Dense(64, activation="relu"), layers.Dropout(0.1),
+                                      layers.Dense(32, activation="relu"), layers.Dense(1)])
+        body = [layers.Input((n, 1)), layers.Conv1D(32, 2, padding="same", activation="relu"),
+                layers.MaxPooling1D(2, padding="same")]
+        body += [layers.LSTM(32)] if self.kind == "CNN-LSTM" else [layers.Flatten()]
+        return models.Sequential(body + [layers.Dense(32, activation="relu"), layers.Dense(1)])
+
+    def _shape(self, X):
+        X = np.asarray(X, dtype="float32")
+        return X if self.kind == "ANN" else X.reshape(X.shape[0], X.shape[1], 1)
+
+    def fit(self, X, y, sample_weight=None):
+        import tensorflow as tf
+        from tensorflow.keras import callbacks
+        tf.keras.utils.set_random_seed(self.seed)
+        self.sc_ = StandardScaler().fit(X)
+        Xs = self._shape(self.sc_.transform(X))
+        self.m_ = self._build(np.asarray(X).shape[1])
+        self.m_.compile(optimizer="adam", loss="mse")
+        self.m_.fit(Xs, np.asarray(y, "float32"), sample_weight=sample_weight, epochs=self.epochs,
+                    batch_size=self.batch_size, verbose=0,
+                    callbacks=[callbacks.EarlyStopping(monitor="loss", patience=15, restore_best_weights=True)])
+        return self
+
+    def predict(self, X):
+        return self.m_.predict(self._shape(self.sc_.transform(X)), verbose=0).ravel()
+
+
+def _make_torch_module(kind, n):
+    import torch.nn as nn
+    if kind == "MLP":
+        return nn.Sequential(nn.Linear(n, 128), nn.ReLU(), nn.Dropout(0.1), nn.Linear(128, 64), nn.ReLU(),
+                             nn.Linear(64, 1))
+
+    class SeqNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            if kind == "CNN1D":
+                self.conv = nn.Sequential(nn.Conv1d(1, 32, 3, padding=1), nn.ReLU(),
+                                          nn.Conv1d(32, 32, 3, padding=1), nn.ReLU(), nn.AdaptiveAvgPool1d(4))
+                self.head = nn.Sequential(nn.Flatten(), nn.Linear(32 * 4, 32), nn.ReLU(), nn.Linear(32, 1))
+            else:
+                self.rnn = (nn.LSTM if kind == "LSTM" else nn.GRU)(1, 32, batch_first=True)
+                self.head = nn.Sequential(nn.Linear(32, 32), nn.ReLU(), nn.Linear(32, 1))
+
+        def forward(self, x):                      # x: (batch, n_features)
+            if kind == "CNN1D":
+                return self.head(self.conv(x.unsqueeze(1)))
+            out, _ = self.rnn(x.unsqueeze(-1))     # features treated as a sequence
+            return self.head(out[:, -1])
+
+    return SeqNet()
+
+
+class TorchNet:
+    """PyTorch regressor (MLP / CNN1D / LSTM / GRU) with a scikit-learn-like API.
+    Supports sample weights, internal validation split and early stopping."""
+
+    def __init__(self, kind="MLP", epochs=300, lr=2e-3, batch_size=64, patience=25, seed=42):
+        self.kind, self.epochs, self.lr = kind, epochs, lr
+        self.batch_size, self.patience, self.seed = batch_size, patience, seed
+
+    def fit(self, X, y, sample_weight=None):
+        import torch
+        gen = torch.Generator(device="cpu").manual_seed(self.seed)
+        torch.manual_seed(self.seed)
+        self.dev_ = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.sc_ = StandardScaler().fit(np.asarray(X, dtype=float))
+        Xs = torch.tensor(self.sc_.transform(np.asarray(X, dtype=float)), dtype=torch.float32)
+        ys = torch.tensor(np.asarray(y, dtype="float32")).view(-1, 1)
+        ws = torch.ones_like(ys) if sample_weight is None else torch.tensor(
+            np.asarray(sample_weight, dtype="float32")).view(-1, 1)
+        n = len(Xs)
+        idx = torch.randperm(n, generator=gen)
+        nv = int(0.1 * n) if n >= 60 else 0
+        va, tr = idx[:nv], idx[nv:]
+        dev = self.dev_
+        self.m_ = _make_torch_module(self.kind, Xs.shape[1]).to(dev)
+        opt = torch.optim.AdamW(self.m_.parameters(), lr=self.lr, weight_decay=1e-3)
+        best, best_state, bad = float("inf"), None, 0
+        for _ in range(self.epochs):
+            self.m_.train()
+            perm = tr[torch.randperm(len(tr), generator=gen)]
+            for i in range(0, len(perm), self.batch_size):
+                b = perm[i:i + self.batch_size]
+                xb, yb, wb = Xs[b].to(dev), ys[b].to(dev), ws[b].to(dev)
+                opt.zero_grad()
+                loss = (wb * (self.m_(xb) - yb) ** 2).mean()
+                loss.backward()
+                opt.step()
+            self.m_.eval()
+            with torch.no_grad():
+                sel = va if nv else tr
+                cur = float((ws[sel].to(dev) * (self.m_(Xs[sel].to(dev)) - ys[sel].to(dev)) ** 2).mean())
+            if cur < best - 1e-6:
+                best, bad = cur, 0
+                best_state = {k: v.detach().clone() for k, v in self.m_.state_dict().items()}
+            else:
+                bad += 1
+                if bad >= self.patience:
+                    break
+        if best_state is not None:
+            self.m_.load_state_dict(best_state)
+        return self
+
+    def predict(self, X):
+        import torch
+        self.m_.eval()
+        with torch.no_grad():
+            xs = torch.tensor(self.sc_.transform(np.asarray(X, dtype=float)), dtype=torch.float32).to(self.dev_)
+            return self.m_(xs).cpu().numpy().ravel()
+
+
+def available_models(include_deep=False, seed=42, light=False, include_torch=False):
+    nt, gb, bo = (100, 150, 200) if light else (300, 300, 400)
+    f = {
+        "Ridge": lambda: Pipeline([("sc", StandardScaler()), ("m", Ridge(alpha=10.0))]),
+        "Lasso": lambda: Pipeline([("sc", StandardScaler()), ("m", Lasso(alpha=0.05, max_iter=20000))]),
+        "ElasticNet": lambda: Pipeline([("sc", StandardScaler()), ("m", ElasticNet(alpha=0.05, l1_ratio=0.5, max_iter=20000))]),
+        "KNN": lambda: Pipeline([("sc", StandardScaler()), ("m", KNeighborsRegressor(n_neighbors=7, weights="distance"))]),
+        "SVR": lambda: Pipeline([("sc", StandardScaler()), ("m", SVR(C=3.0, epsilon=0.05))]),
+        "MLP (ANN)": lambda: Pipeline([("sc", StandardScaler()), ("m", MLPRegressor(
+            hidden_layer_sizes=(64, 32), alpha=1e-2, max_iter=800, early_stopping=True, random_state=seed))]),
+        "Random Forest": lambda: RandomForestRegressor(n_estimators=nt, min_samples_leaf=2, n_jobs=-1, random_state=seed),
+        "Extra Trees": lambda: ExtraTreesRegressor(n_estimators=nt, min_samples_leaf=2, n_jobs=-1, random_state=seed),
+        "Gradient Boosting": lambda: GradientBoostingRegressor(n_estimators=gb, learning_rate=0.05, max_depth=3,
+                                                              subsample=0.8, random_state=seed),
+    }
+    try:
+        import xgboost as xgb
+        f["XGBoost"] = lambda: xgb.XGBRegressor(n_estimators=bo, learning_rate=0.05, max_depth=4, subsample=0.8,
+                                                colsample_bytree=0.8, objective="reg:squarederror",
+                                                random_state=seed, n_jobs=-1)
+    except ImportError:
+        pass
+    try:
+        import lightgbm as lgb
+        f["LightGBM"] = lambda: lgb.LGBMRegressor(n_estimators=bo, learning_rate=0.05, num_leaves=15, subsample=0.8,
+                                                  colsample_bytree=0.8, random_state=seed, verbose=-1)
+    except ImportError:
+        pass
+    if light:  # slow models dropped in light mode
+        for k in ("SVR", "MLP (ANN)"):
+            f.pop(k, None)
+    if include_deep:
+        for k in ("ANN", "CNN", "CNN-LSTM"):
+            f[f"{k} (Keras)"] = (lambda kk=k: KerasNet(kk, seed=seed))
+    if include_torch:
+        for k in ("MLP", "CNN1D", "LSTM", "GRU"):
+            f[f"{k} (PyTorch)"] = (lambda kk=k: TorchNet(kk, seed=seed))
+    return f
+
+
+def make_sample_weights(df, group_col, year_col, yield_col, half_life=None, cluster_weighting=True):
+    """Weight = recency decay x cluster stability (inverse coefficient of variation of yield)."""
+    w = np.ones(len(df))
+    if half_life:
+        w *= 0.5 ** ((df[year_col].max() - df[year_col].values) / float(half_life))
+    if cluster_weighting and group_col:
+        g = df.groupby(group_col, dropna=False)[yield_col]
+        cv = (g.transform("std") / g.transform("mean")).fillna(g.transform("std").median() / df[yield_col].mean())
+        cw = 1.0 / (cv.fillna(cv.median()).values + 0.05)
+        cw = np.clip(cw / np.nanmean(cw), 0.5, 2.0)
+        w *= cw
+    return w / w.mean()
+
+
+def _fit(model, X, y, w):
+    if w is not None:
+        try:
+            if isinstance(model, Pipeline):
+                model.fit(X, y, **{f"{model.steps[-1][0]}__sample_weight": w})
+            else:
+                model.fit(X, y, sample_weight=w)
+            return model
+        except TypeError:
+            pass
+        except ValueError as e:
+            if "sample_weight" not in str(e):
+                raise
+    model.fit(X, y)
+    return model
+
+
+def make_cv_splits(X, years, groups=None, strategy="loyo", n_splits=5, seed=42):
+    """Build train/test index splits for Leave-One-Year-Out (loyo), GroupKFold (group), or KFold (kfold)."""
+    years = np.asarray(years)
+    uy = np.unique(years[~pd.isna(years)])
+
+    if strategy == "group" and groups is not None:
+        g_arr = np.asarray(groups)
+        n_groups = len(np.unique(g_arr[~pd.isna(g_arr)]))
+        if n_groups >= 2:
+            gkf = GroupKFold(n_splits=min(n_splits, n_groups))
+            return list(gkf.split(X, groups=g_arr))
+
+    if strategy == "loyo" and len(uy) >= 3:
+        return [(np.where(years != u)[0], np.where(years == u)[0]) for u in uy]
+
+    kf = KFold(n_splits=min(n_splits, len(X)), shuffle=True, random_state=seed)
+    return list(kf.split(X))
+
+
+def cross_validate(factories, X, y, years, w=None, groups=None, strategy="loyo", seed=42, progress=None):
+    """Cross-validate models using Leave-One-Year-Out (LOYO), GroupKFold, or KFold."""
+    splits = make_cv_splits(X, years, groups=groups, strategy=strategy, seed=seed)
+    oof, errors = {}, {}
+    y = np.asarray(y, dtype=float)
+    for i, (name, fac) in enumerate(factories.items()):
+        if progress:
+            progress(i / max(len(factories), 1), f"Validating ({strategy.upper()}) {name}")
+        pred = np.full(len(y), np.nan)
+        try:
+            for tr, te in splits:
+                mu, sd = y[tr].mean(), y[tr].std() + 1e-9
+                m = _fit(fac(), X.iloc[tr], (y[tr] - mu) / sd, None if w is None else w[tr])
+                pred[te] = m.predict(X.iloc[te]) * sd + mu
+            oof[name] = pred
+        except Exception as e:  # keep going if one model fails
+            errors[name] = str(e)[:150]
+    return oof, errors
+
+
+def metrics_table(oof, y):
+    rows = []
+    for n, p in oof.items():
+        ok = ~np.isnan(p)
+        if not ok.any():
+            continue
+        rows.append(dict(Model=n, R2=r2_score(y[ok], p[ok]),
+                         RMSE=float(np.sqrt(mean_squared_error(y[ok], p[ok]))),
+                         MAE=mean_absolute_error(y[ok], p[ok]),
+                         MAPE_pct=float(np.mean(np.abs((y[ok] - p[ok]) / y[ok])) * 100)))
+    return pd.DataFrame(rows).sort_values("RMSE").reset_index(drop=True)
+
+
+def ensemble_weights(metrics, top_k=5):
+    top = metrics.sort_values("RMSE").head(top_k)
+    pos = top[top["R2"] > 0]
+    top = pos if len(pos) else top.head(1)
+    w = 1.0 / top["RMSE"] ** 2
+    return pd.Series((w / w.sum()).values, index=top["Model"].values).to_dict()
+
+
+def fit_and_predict(factories, weights, X_lab, y_lab, X_new, w=None, predict_models=None):
+    """Fit models on all labelled data.
+    - `predict_models`: iterable of model names to predict (defaults to all `factories`).
+    - `weights`: dict of {model_name: weight} used to compute the weighted ensemble `ens`.
+    """
+    mu, sd = y_lab.mean(), y_lab.std() + 1e-9
+    names_to_fit = list(dict.fromkeys(list(predict_models or factories.keys()) + list(weights.keys())))
+    preds, fitted, fit_errors = {}, {}, {}
+    for name in names_to_fit:
+        if name not in factories:
+            continue
+        try:
+            m = _fit(factories[name](), X_lab, (y_lab - mu) / sd, w)
+            preds[name] = m.predict(X_new) * sd + mu
+            fitted[name] = m
+        except Exception as e:
+            fit_errors[name] = str(e)[:150]
+    active_w = {n: wt for n, wt in weights.items() if n in preds}
+    w_sum = sum(active_w.values()) or 1.0
+    ens = sum((active_w[n] / w_sum) * preds[n] for n in active_w) if active_w else np.zeros(len(X_new))
+    return preds, ens, fitted, fit_errors
+
+
+def feature_importance(X, y, w=None, seed=42, light=False):
+    nt = 100 if light else 300
+    out = pd.DataFrame({"Feature": X.columns})
+    rf = RandomForestRegressor(n_estimators=nt, min_samples_leaf=2, n_jobs=-1, random_state=seed).fit(X, y, sample_weight=w)
+    out["RandomForest_importance"] = rf.feature_importances_
+    et = ExtraTreesRegressor(n_estimators=nt, min_samples_leaf=2, n_jobs=-1, random_state=seed).fit(X, y, sample_weight=w)
+    out["ExtraTrees_importance"] = et.feature_importances_
+    try:
+        import xgboost as xgb
+        out["XGBoost_importance"] = xgb.XGBRegressor(n_estimators=150 if light else 300, learning_rate=0.05, max_depth=4,
+                                                    random_state=seed).fit(X, y, sample_weight=w).feature_importances_
+    except Exception:
+        pass
+    return out.sort_values("RandomForest_importance", ascending=False).reset_index(drop=True)
+
+
+# =============================================================================
+# 6. Ground evidence: names, news, reports, CCE
+# =============================================================================
+DEFAULT_ALIASES = {  # old / variant spelling -> current name (user can edit in the app)
+    "osmanabad": "dharashiv", "usmanabad": "dharashiv",
+    "aurangabad": "chhatrapati sambhajinagar", "sambhajinagar": "chhatrapati sambhajinagar",
+    "chhatrapati sambhaji nagar": "chhatrapati sambhajinagar",
+    "ahmednagar": "ahilyanagar", "ahmadnagar": "ahilyanagar", "ahilya nagar": "ahilyanagar",
+    "buldana": "buldhana", "gondiya": "gondia", "yeotmal": "yavatmal",
+    "nasik": "nashik", "sholapur": "solapur", "amaravati": "amravati",
+}
+MARATHI_ALIASES = {
+    "लातूर": "latur", "नागपूर": "nagpur", "पुणे": "pune", "नाशिक": "nashik", "ठाणे": "thane", "पालघर": "palghar",
+    "रायगड": "raigad", "रत्नागिरी": "ratnagiri", "सिंधुदुर्ग": "sindhudurg", "कोल्हापूर": "kolhapur",
+    "सांगली": "sangli", "सातारा": "satara", "सोलापूर": "solapur", "अहिल्यानगर": "ahilyanagar",
+    "अहमदनगर": "ahilyanagar", "धुळे": "dhule", "नंदुरबार": "nandurbar", "जळगाव": "jalgaon",
+    "छत्रपती संभाजीनगर": "chhatrapati sambhajinagar", "औरंगाबाद": "chhatrapati sambhajinagar",
+    "जालना": "jalna", "बीड": "beed", "धाराशिव": "dharashiv", "उस्मानाबाद": "dharashiv", "नांदेड": "nanded",
+    "हिंगोली": "hingoli", "परभणी": "parbhani", "बुलढाणा": "buldhana", "अकोला": "akola", "वाशिम": "washim",
+    "अमरावती": "amravati", "यवतमाळ": "yavatmal", "वर्धा": "wardha", "भंडारा": "bhandara", "गोंदिया": "gondia",
+    "चंद्रपूर": "chandrapur", "गडचिरोली": "gadchiroli", "मुंबई": "mumbai",
+}
+CROP_MARATHI = {"paddy": "भात", "rice": "भात", "soybean": "सोयाबीन", "cotton": "कापूस", "tur": "तूर",
+                "jowar": "ज्वारी", "maize": "मका", "bajra": "बाजरी", "sugarcane": "ऊस", "gram": "हरभरा",
+                "wheat": "गहू", "onion": "कांदा", "groundnut": "भुईमूग"}
+
+
+def all_aliases(user_aliases=None):
+    """User-editable English aliases + built-in Marathi district names."""
+    return {**MARATHI_ALIASES, **(user_aliases or {})}
+
+
+def marathi_names_for(canon):
+    return [k for k, v in MARATHI_ALIASES.items() if v == canon]
+
+
+_STOP = re.compile(r"\b(taluka|tahsil|tehsil|circle|mandal|district|dist|block|tq|tal)\b")
+_PUNCT = re.compile(r"[!-/:-@\[-`{-~।॥“”‘’–—]+")
+_DEVNUM = str.maketrans("०१२३४५६७८९", "0123456789")
+
+
+def _clean(s):
+    s = str(s).lower().translate(_DEVNUM)
+    return " ".join(_PUNCT.sub(" ", s).split())
+
+
+def _alias_regex(aliases):
+    keys = set(aliases) | set(aliases.values())
+    asc = [k for k in keys if k and k.isascii()]
+    dev = [k for k in keys if k and not k.isascii()]
+    parts = []
+    if asc:
+        parts.append(r"\b(?:" + "|".join(sorted(map(re.escape, asc), key=len, reverse=True)) + r")\b")
+    if dev:
+        parts.append("(?:" + "|".join(sorted(map(re.escape, dev), key=len, reverse=True)) + ")")
+    return re.compile("|".join(parts))
+
+
+def _alias_sub(rx, aliases, s):
+    out = rx.sub(lambda m: " " + aliases.get(m.group(0), m.group(0)) + " ", s)
+    return " ".join(out.split())
+
+
+def norm_name(s, aliases):
+    s = _STOP.sub(" ", str(s).lower())
+    return _alias_sub(_alias_regex(aliases), aliases, _clean(s))
+
+
+def build_region_list(df, level_cols, aliases):
+    """level_cols: {'circle': colname, ...} -> DataFrame(region, level, canon)."""
+    rows = []
+    for lvl, col in level_cols.items():
+        if col and col in df:
+            for v in df[col].dropna().unique():
+                c = norm_name(v, aliases)
+                if len(c) >= 3:
+                    rows.append((str(v), lvl, c))
+    return pd.DataFrame(rows, columns=["region", "level", "canon"]).drop_duplicates()
+
+
+NEG = {"severe": ["drought", "dry spell", "crop failure", "crop loss", "washed away", "submerged", "devastat",
+                  "wilted", "dried up", "total loss", "heavy loss",
+                  "दुष्काळ", "पावसाचा खंड", "पीक वाया", "पिके वाया", "करपली", "करपले", "नापिकी"],
+       "moderate": ["flood", "excess rain", "heavy rain", "waterlogging", "hailstorm", "pest", "bollworm",
+                    "mosaic", "stem borer", "blast", "delayed monsoon", "rainfall deficit", "deficit rain",
+                    "damage", "affected", "dip in yield", "yield loss", "lower yield",
+                    "अतिवृष्टी", "पूर", "गारपीट", "कीड", "खोडकिडा", "रोग", "पाणी साचले", "नुकसान", "बाधित"],
+       "mild": ["erratic", "untimely", "stress", "below normal", "lower sowing", "reduced sowing",
+                "अनियमित", "अवकाळी", "कमी पाऊस", "पेरणी लांबली"]}
+POS = ["bumper", "good yield", "favourable", "favorable", "above normal", "surplus", "good rainfall",
+       "healthy crop", "record production", "normal monsoon",
+       "चांगला पाऊस", "भरघोस", "बंपर", "समाधानकारक पाऊस", "चांगले उत्पादन"]
+GENERIC_CROP_WORDS = ["kharif", "crop", "crops", "farmer", "farmers", "खरीप", "पीक", "पिके", "पिका", "शेतकरी", "शेतकऱ्य"]
+SEV_PCT = {"severe": 20.0, "moderate": 10.0, "mild": 4.0}
+POS_PCT = -4.0
+_PCT = re.compile(r"(\d{1,3}(?:\.\d+)?)\s?(?:%|per ?cent|percent|टक्के|टक्का)", re.I)
+_LOSSW = re.compile(r"damage|loss|affected|declin|drop|fall|reduc|lower|deficit|hit|destroy|wash|"
+                    r"नुकसान|घट|कमी|वाया|बाधित|करपल|खंड", re.I)
+_YLD = re.compile(r"(\d+(?:[.,]\d+)?)\s*(kg|quintals?|qtl|q|tonnes?|tons?|t)\s*(?:/|per)\s*(?:ha|hectare)", re.I)
+_YLD_MR = re.compile(r"(?:(\d+(?:[.,]\d+)?)\s*(क्विंटल|किलो|टन)\s*(?:प्रति\s*)?(?:हेक्टर|हेक्टरी))|"
+                     r"(?:हेक्टरी\s*(\d+(?:[.,]\d+)?)\s*(क्विंटल|किलो|टन))")
+_MR_UNIT = {"क्विंटल": "quintal", "किलो": "kg", "टन": "tonne"}
+
+
+def _to_unit(val, from_u, to_u):
+    f = from_u.lower()
+    kg = val * (100 if f.startswith(("quintal", "qtl", "q")) else 1000 if f.startswith(("t", "ton")) else 1)
+    return kg if to_u == "kg/ha" else kg / 100 if to_u == "q/ha" else kg / 1000
+
+
+def analyse_text(text, regions, crop_words, default_year, aliases, source="", unit="kg/ha", url="", year_hint=None):
+    """Find (region, year, damage %, stated yield) statements in English or Marathi text."""
+    if regions.empty:
+        return []
+    aliases = all_aliases(aliases)
+    text = str(text).translate(_DEVNUM)
+    sents = [s.strip() for s in re.split(r"(?<=[.!?।])\s+|\n+", text) if s.strip()]
+    rx = _alias_regex(aliases)
+    cw = [w.lower() for w in crop_words] + [CROP_MARATHI[w.lower()] for w in crop_words if w.lower() in CROP_MARATHI] \
+        + GENERIC_CROP_WORDS
+    out = []
+    prev_hit, prev_txt = None, ""
+    for ch in sents:
+        canon_txt = _alias_sub(rx, aliases, _clean(ch))
+        hit = regions[regions["canon"].apply(lambda c: re.search(rf"\b{re.escape(c)}\b", canon_txt) is not None)]
+        ctx_txt = ch
+        if hit.empty and prev_hit is not None:
+            hit, ctx_txt = prev_hit, prev_txt + " " + ch
+        prev_hit, prev_txt = (hit if not hit.empty and ctx_txt == ch else None), ch
+        if hit.empty:
+            continue
+        low = ctx_txt.lower()
+        if not any(w in low for w in cw):
+            continue
+        sev = next((k for k in ("severe", "moderate", "mild") if any(w in low for w in NEG[k])), None)
+        pos = any(w in low for w in POS)
+        dmg, kind = None, ""
+        cl = ch.lower()
+        for m in _PCT.finditer(cl):
+            v = float(m.group(1))
+            if v > 100:
+                continue
+            ctx = cl[max(0, m.start() - 80): m.end() + 80]
+            if _LOSSW.search(ctx):
+                near = cl[max(0, m.start() - 40): m.end() + 40]
+                if re.search(r"rain|monsoon|पाऊस|मान्सून", near):
+                    dmg, kind = v * 0.3, "rainfall deviation x0.3 (heuristic)"
+                else:
+                    dmg, kind = v, "stated damage/loss %"
+                break
+        if dmg is None and sev:
+            dmg, kind = SEV_PCT[sev], f"keyword severity: {sev}"
+        elif dmg is None and pos:
+            dmg, kind = POS_PCT, "positive keywords"
+        sy = None
+        ym = _YLD.search(ch)
+        if ym:
+            sy = _to_unit(float(ym.group(1).replace(",", ".")), ym.group(2), unit)
+        else:
+            mm = _YLD_MR.search(ch)
+            if mm:
+                val, u = (mm.group(1), mm.group(2)) if mm.group(1) else (mm.group(3), mm.group(4))
+                sy = _to_unit(float(val.replace(",", ".")), _MR_UNIT[u], unit)
+        if dmg is None and sy is None:
+            continue
+        yrs = [int(y) for y in re.findall(r"\b(20[1-4]\d)\b", ctx_txt)]
+        yr = year_hint or (max(yrs) if yrs else default_year)
+        for _, r in hit.iterrows():
+            out.append(dict(use=True, year=int(yr), region=r["region"], level=r["level"], damage_pct=dmg,
+                            basis=kind, stated_yield=sy, source=source, url=url, snippet=ctx_txt[:300]))
+    return out
+
+
+def read_report_file(name, data: bytes, regions, crop_words, default_year, aliases, unit="kg/ha"):
+    """Word / Excel / CSV / txt report uploaded by the user -> evidence rows."""
+    ext = name.lower().rsplit(".", 1)[-1]
+    rows = []
+    if ext == "docx":
+        import docx
+        d = docx.Document(io.BytesIO(data))
+        text = "\n".join(p.text for p in d.paragraphs)
+        for t in d.tables:
+            for r in t.rows:
+                text += "\n" + " ; ".join(c.text for c in r.cells)
+        rows += analyse_text(text, regions, crop_words, default_year, aliases, source=name, unit=unit)
+    elif ext in ("xlsx", "xls", "csv"):
+        sheets = {"csv": pd.read_csv(io.BytesIO(data))} if ext == "csv" else pd.read_excel(io.BytesIO(data), sheet_name=None)
+        for sh in sheets.values():
+            ycol = next((c for c in sh.columns if "year" in str(c).lower()), None)
+            dcol = [c for c in sh.columns if re.search(r"damage|loss", str(c).lower())
+                    and pd.api.types.is_numeric_dtype(sh[c])]
+            for _, r in sh.iterrows():
+                txt = " ; ".join(f"{c}: {v}" for c, v in r.items() if pd.notna(v))
+                if dcol and pd.notna(r[dcol[0]]):
+                    txt += f" . {r[dcol[0]]}% crop damage"
+                hint = int(r[ycol]) if ycol and pd.notna(r[ycol]) else None
+                rows += analyse_text(txt + ". crop", regions, crop_words, default_year, aliases,
+                                     source=name, unit=unit, year_hint=hint)
+    else:
+        rows += analyse_text(data.decode("utf-8", "ignore"), regions, crop_words, default_year, aliases,
+                             source=name, unit=unit)
+    return rows
+
+
+def fetch_google_news(region, crop, year, max_items=8, timeout=15):
+    """Headlines from Google News RSS (needs internet)."""
+    import urllib.parse
+    import xml.etree.ElementTree as ET
+    import requests
+    q = f'{region} Maharashtra {crop} (drought OR flood OR "crop damage" OR yield OR "dry spell") {year}'
+    url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+        {"q": q, "hl": "en-IN", "gl": "IN", "ceid": "IN:en"})
+    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+    r.raise_for_status()
+    items = []
+    for it in ET.fromstring(r.content).iter("item"):
+        try:
+            pub = parsedate_to_datetime(it.findtext("pubDate"))
+        except Exception:
+            continue
+        if not (pd.Timestamp(year=year, month=6, day=1, tz=pub.tzinfo) <= pd.Timestamp(pub)
+                <= pd.Timestamp(year=year + 1, month=3, day=31, tz=pub.tzinfo)):
+            continue
+        desc = re.sub(r"<[^>]+>", " ", unescape(it.findtext("description") or ""))
+        src = it.findtext("source") or "Google News"
+        items.append(dict(title=it.findtext("title") or "", text=f"{it.findtext('title')}. {desc}",
+                          link=it.findtext("link") or "", source=src, date=pub.date().isoformat()))
+        if len(items) >= max_items:
+            break
+    return items
+
+
+NEWS_SOURCE_GROUPS = {
+    "English press (state & national)": dict(lang="en", engine="google", examples="The Hindu, Times of India, Hindustan Times, Indian Express, Mid-day, Free Press Journal, Nagpur Today, Pune Mirror",
+        domains=["thehindu.com", "timesofindia.indiatimes.com", "hindustantimes.com", "indianexpress.com",
+                 "business-standard.com", "thehindubusinessline.com", "mid-day.com", "freepressjournal.in",
+                 "nagpurtoday.in", "punemirror.com"]),
+    "Marathi press (state & local)": dict(lang="mr", engine="google", examples="Lokmat, Loksatta, eSakal, Maharashtra Times, Pudhari, Divya Marathi, ABP Majha, TV9 Marathi, Saam TV, News18 Lokmat",
+        domains=["lokmat.com", "loksatta.com", "esakal.com", "maharashtratimes.com", "pudhari.news",
+                 "divyamarathi.bhaskar.com", "abpmajha.abplive.com", "tv9marathi.com", "saamtv.com",
+                 "lokmat.news18.com", "marathi.hindustantimes.com"]),
+    "Agriculture press": dict(lang="both", engine="google", examples="Agrowon, Krishi Jagran, Rural Voice, Down To Earth",
+        domains=["agrowon.com", "krishijagran.com", "ruralvoice.in", "downtoearth.org.in"]),
+    "Government & IMD": dict(lang="en", engine="google", examples="PIB, Maharashtra Government, Maharashtra Agriculture Dept, IMD",
+        domains=["pib.gov.in", "maharashtra.gov.in", "mahaagri.gov.in", "imd.gov.in"]),
+    "Bing News (open web)": dict(lang="both", engine="bing", examples="any other site Bing News indexes", domains=[]),
+}
+SEARCH_TOPICS = {
+    "Drought / dry spell": (['drought', '"dry spell"', '"rainfall deficit"'], ['दुष्काळ', '"पावसाचा खंड"', '"कमी पाऊस"']),
+    "Flood / excess rain": (['flood', '"heavy rain"', 'waterlogging', 'hailstorm'], ['अतिवृष्टी', 'पूर', 'गारपीट']),
+    "Crop damage / loss": (['"crop damage"', '"crop loss"', 'panchnama'], ['"पीक नुकसान"', '"पिकांचे नुकसान"', 'पंचनामे']),
+    "Pests & disease": (['pest', 'disease', 'bollworm', '"yellow mosaic"'], ['कीड', 'रोग', '"किडीचा प्रादुर्भाव"']),
+    "Crop insurance (PMFBY) claims": (['"crop insurance"', 'PMFBY'], ['पीकविमा', '"पीक विमा"']),
+    "Yield / production estimate": (['yield', 'production', 'CCE'], ['उत्पादन', 'उत्पन्न', '"पीक कापणी"']),
+    "Sowing & monsoon progress": (['sowing', 'monsoon'], ['पेरणी', 'मान्सून']),
+}
+_NEWS_HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+
+def _title_key(t):
+    t = re.sub(r"\s+[-–|]\s+[^-–|]{2,45}$", "", str(t))
+    return _clean(t)
+
+
+def _similar(a, b, thr=0.82):
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    ta, tb = set(a.split()), set(b.split())
+    if ta and tb and len(ta & tb) / len(ta | tb) >= 0.7:
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= thr
+
+
+class Deduper:
+    """Remembers every article already kept (same link or near-identical headline) so it is never shown twice."""
+
+    def __init__(self):
+        self.keys, self.links = [], set()
+
+    def is_dup(self, title, link=""):
+        k = _title_key(title)
+        if (link and link in self.links) or any(_similar(k, o) for o in self.keys):
+            return True
+        self.keys.append(k)
+        if link:
+            self.links.add(link)
+        return False
+
+
+def dedupe_evidence(df):
+    """Keep one row per story for each region and year."""
+    if df is None or df.empty:
+        return df
+    keep, seen = [], {}
+    for idx, row in df.iterrows():
+        g = (str(row["region"]).lower(), str(row["year"]))
+        key = _title_key(str(row["snippet"])[:140])
+        lst = seen.setdefault(g, [])
+        if any(_similar(key, o) for o in lst):
+            continue
+        lst.append(key)
+        keep.append(idx)
+    return df.loc[keep].reset_index(drop=True)
+
+
+def _parse_rss(content):
+    import urllib.parse
+    import xml.etree.ElementTree as ET
+    items = []
+    for it in ET.fromstring(content).iter("item"):
+        d = {c.tag.split("}")[-1].lower(): (c.text or "") for c in it}
+        link = d.get("link", "")
+        if "bing.com" in link and "url=" in link:
+            link = urllib.parse.parse_qs(urllib.parse.urlparse(link).query).get("url", [link])[0]
+        try:
+            pub = parsedate_to_datetime(d.get("pubdate", ""))
+        except Exception:
+            continue
+        title = d.get("title", "")
+        desc = re.sub(r"<[^>]+>", " ", unescape(d.get("description", "")))
+        desc = " ".join(desc.split())
+        text = desc if desc.lower().startswith(title.lower()[:40]) and desc else f"{title}. {desc}"
+        items.append(dict(title=title, text=text, link=link, source=d.get("source", "") or "news", pub=pub))
+    return items
+
+
+def fetch_news_multi(region, crop, year, groups, topics, extra="", aliases=None, deduper=None, per_query=12,
+                     timeout=15, pause=0.3, sub_progress=None):
+    """Search the chosen source groups for one region and season. Returns (articles, stats, errors)."""
+    import time
+    import urllib.parse
+    import requests
+    dd = deduper or Deduper()
+    al = all_aliases(aliases)
+    canon = norm_name(region, al)
+    mr_names = marathi_names_for(canon)
+    en_terms = " OR ".join(t for tp in topics for t in SEARCH_TOPICS[tp][0])
+    mr_terms = " OR ".join(t for tp in topics for t in SEARCH_TOPICS[tp][1])
+    crop_mr = CROP_MARATHI.get(str(crop).lower(), crop)
+    start, end = pd.Timestamp(year=year, month=6, day=1), pd.Timestamp(year=year + 1, month=3, day=31)
+    dates = f"after:{year}-06-01 before:{year + 1}-03-31"
+    arts, stats, errors = [], {}, []
+
+    def run(label, url):
+        if sub_progress:
+            sub_progress(label)
+        try:
+            r = requests.get(url, headers=_NEWS_HEADERS, timeout=timeout)
+            r.raise_for_status()
+            got = dup = 0
+            for it in _parse_rss(r.content):
+                pub = pd.Timestamp(it["pub"]).tz_localize(None) if pd.Timestamp(it["pub"]).tzinfo else pd.Timestamp(it["pub"])
+                if not (start <= pub <= end):
+                    continue
+                if dd.is_dup(it["title"], it["link"]):
+                    dup += 1
+                    continue
+                it.update(date=pub.date().isoformat(), group=label)
+                arts.append(it)
+                got += 1
+                if got >= per_query:
+                    break
+            s_ = stats.setdefault(label, dict(articles=0, duplicates=0))
+            s_["articles"] += got
+            s_["duplicates"] += dup
+        except Exception as e:
+            errors.append(f"{region} {year} [{label}]: {str(e)[:70]}")
+        time.sleep(pause)
+
+    for label in groups:
+        spec = NEWS_SOURCE_GROUPS[label]
+        langs = ["en", "mr"] if spec["lang"] == "both" else [spec["lang"]]
+        for lg in langs:
+            place = region if lg == "en" or not mr_names else mr_names[0]
+            cropw = crop if lg == "en" else crop_mr
+            terms = en_terms if lg == "en" else mr_terms
+            if spec["engine"] == "google":
+                site = "(" + " OR ".join(f"site:{d}" for d in spec["domains"]) + ")"
+                q = f'"{place}" {cropw} ({terms}) {extra} {site} {dates}'
+                url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+                    {"q": q, "hl": "en-IN" if lg == "en" else "mr", "gl": "IN", "ceid": "IN:en" if lg == "en" else "IN:mr"})
+            else:
+                q = f'{place} {"Maharashtra " if lg == "en" else ""}{cropw} ({terms}) {extra}'
+                url = "https://www.bing.com/news/search?" + urllib.parse.urlencode(
+                    {"q": q, "format": "rss", "setlang": "en-IN" if lg == "en" else "mr-IN", "cc": "IN"})
+            run(label + (" (Marathi)" if lg == "mr" else ""), url)
+    return arts, stats, errors
+
+
+def aggregate_evidence(pred_df, evid, level_cols, aliases, year_col, cap_neg=40.0, cap_pos=5.0):
+    """For each prediction row take the most specific evidence available (circle > taluka > district > cluster)."""
+    res = pd.DataFrame(index=pred_df.index, columns=["Ground_damage_pct", "Ground_stated_yield", "Ground_level", "Ground_n"])
+    if evid is None or evid.empty:
+        return res
+    ev = evid[evid["use"].astype(bool)].copy()
+    for k in ("damage_pct", "stated_yield", "year"):
+        ev[k] = pd.to_numeric(ev[k], errors="coerce")
+    ev = ev[ev["year"].notna()]
+    ev["canon"] = ev["region"].apply(lambda s: norm_name(s, aliases))
+    for lvl in ("circle", "taluka", "district", "cluster"):
+        col = level_cols.get(lvl)
+        if not col or col not in pred_df:
+            continue
+        canon = pred_df[col].apply(lambda s: norm_name(s, aliases))
+        e = ev[ev["level"] == lvl]
+        if e.empty:
+            continue
+        g = e.groupby(["canon", "year"]).agg(d=("damage_pct", "mean"), s=("stated_yield", "mean"), n=("canon", "size"))
+        for i in pred_df.index[res["Ground_level"].isna()]:
+            k = (canon[i], int(pred_df.at[i, year_col]))
+            if k in g.index:
+                r = g.loc[k]
+                res.at[i, "Ground_damage_pct"] = np.clip(r["d"], -cap_pos, cap_neg) if pd.notna(r["d"]) else np.nan
+                res.at[i, "Ground_stated_yield"] = r["s"]
+                res.at[i, "Ground_level"] = lvl
+                res.at[i, "Ground_n"] = int(r["n"])
+    return res
+
+
+def attach_cce(pred_df, cce, cce_name_col, cce_year_col, cce_yield_col, data_name_col, aliases, year_col):
+    canon = pred_df[data_name_col].apply(lambda s: norm_name(s, aliases))
+    c = cce[[cce_name_col, cce_year_col, cce_yield_col]].copy()
+    c["canon"] = c[cce_name_col].apply(lambda s: norm_name(s, aliases))
+    c["yr"] = pd.to_numeric(c[cce_year_col], errors="coerce")
+    c["y"] = pd.to_numeric(c[cce_yield_col], errors="coerce")
+    g = c.groupby(["canon", "yr"])["y"].mean()
+    return pd.Series([g.get((canon[i], pred_df.at[i, year_col]), np.nan) for i in pred_df.index], index=pred_df.index)
+
+
+def final_yield(model_yield, damage_pct, stated, cce, strength=0.5, w_stated=0.4, w_cce=0.8):
+    """Ground knowledge first: CCE > news-stated yield > news damage % > model alone."""
+    model_yield = np.asarray(model_yield, float)
+    d = np.nan_to_num(np.asarray(damage_pct, float), nan=0.0)
+    adj = model_yield * (1 - strength * d / 100.0)
+    st = np.asarray(stated, float)
+    s2 = np.where(~np.isnan(st), w_stated * st + (1 - w_stated) * adj, adj)
+    cc = np.asarray(cce, float)
+    fin = np.where(~np.isnan(cc), w_cce * cc + (1 - w_cce) * s2, s2)
+    basis = np.where(~np.isnan(cc), "CCE yield",
+             np.where(~np.isnan(st), "News/report stated yield",
+              np.where(d != 0, "News/report damage %", "Model only")))
+    return fin, basis
