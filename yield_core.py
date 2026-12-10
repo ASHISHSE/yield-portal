@@ -7,7 +7,7 @@ Pipeline
      + optional previous-year yield features (time-aware, no look-ahead)
   3. gap filling: several imputers are tested by hiding known values; the best one is used
   4. correlation report (Pearson, Spearman, within-cluster, mutual information)
-  5. many models, validated leave-one-year-out; ensemble weighted by out-of-fold RMSE
+  5. many models, validated via LOYO / GroupKFold / KFold; ensemble weighted by out-of-fold RMSE
   6. ground evidence (news / uploaded reports / CCE) -> adjustment of the model yield
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ from sklearn.feature_selection import mutual_info_regression
 from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.linear_model import BayesianRidge, ElasticNet, Lasso, Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import KFold
+from sklearn.model_selection import GroupKFold, KFold
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import Pipeline
@@ -97,16 +97,18 @@ def clean_frame(df, year_col, yield_col, feats, max_missing=0.6):
 _STAT = r"(max|mean|min|sum|std|median|avg)"
 
 
-def engineer_features(df, feats, group_col=None, add_squares=False):
-    """Label-free feature engineering driven by the column names that are present."""
+def engineer_features(df, feats, group_col=None, add_squares=False, ref_mask=None):
+    """Label-free feature engineering driven by the column names that are present.
+    If `ref_mask` (boolean Series) is given, baseline means/stds are computed from those rows only."""
     out = df.copy()
     created = []
     low = {c: c.lower() for c in feats}
     by_low = {v: k for k, v in low.items()}
+    ref = out.loc[ref_mask] if (ref_mask is not None and ref_mask.any()) else out
 
     def add(name, ser):
         if name not in out.columns:
-            out[name] = pd.Series(ser).replace([np.inf, -np.inf], np.nan)
+            out[name] = pd.Series(ser, index=out.index).replace([np.inf, -np.inf], np.nan)
             created.append(name)
 
     stems = {}
@@ -126,34 +128,40 @@ def engineer_features(df, feats, group_col=None, add_squares=False):
             tgt = low[c].replace("vh", "vv")
             if tgt in by_low:
                 vv = by_low[tgt]
-                if out[c].median() < 0:  # dB values -> difference
+                if ref[c].median() < 0:  # dB values -> difference
                     add(f"{c}_minus_{vv}", out[c] - out[vv])
                 else:
                     add(f"{c}_over_{vv}", out[c] / out[vv].replace(0, np.nan))
 
-    z = lambda s: (s - s.mean()) / (s.std() + 1e-9)
+    def z(col):
+        mu = ref[col].mean()
+        sd = ref[col].std() + 1e-9
+        return (out[col] - mu) / sd
+
     veg = [c for c in feats if re.search(r"ndvi|evi|fpar|lai", low[c])][:4]
     rain = [c for c in feats if re.search(r"rain|precip|ppt", low[c])][:2]
     for v in veg:
         for r in rain:
-            add(f"{v}_x_{r}", z(out[v]) * z(out[r]))
+            add(f"{v}_x_{r}", z(v) * z(r))
 
-    for c in feats:  # deviation from the group's own multi-year mean (year-to-year signal)
+    for c in feats:  # deviation from the group's own multi-year mean (computed on ref rows)
         if group_col and group_col in out:
-            dev = out[c] - out.groupby(group_col, dropna=False)[c].transform("mean")
+            grp_means = ref.groupby(group_col, dropna=False)[c].mean()
+            base = out[group_col].map(grp_means).fillna(ref[c].mean())
+            dev = out[c] - base
         else:
-            dev = out[c] - out[c].mean()
+            dev = out[c] - ref[c].mean()
         add(f"{c}_dev", dev.fillna(0))
 
     if add_squares:
         for c in feats:
-            add(f"{c}_sq", z(out[c]) ** 2)
+            add(f"{c}_sq", z(c) ** 2)
     return out, created
 
 
 def add_history_features(df, group_col, year_col, yield_col):
     """Previous-year yield and expanding mean of earlier yields (never uses the row's own or future yield)."""
-    out = df.sort_values([group_col, year_col]).copy()
+    out = df.sort_values([group_col, year_col], kind="mergesort").copy()
     g = out.groupby(group_col, dropna=False)[yield_col]
     out["hist_prev_yield"] = g.transform(lambda s: s.ffill().shift(1))
     out["hist_mean_yield"] = g.transform(lambda s: s.expanding().mean().shift(1))
@@ -176,22 +184,31 @@ def _imputers(seed=42, include_rf=True):
     return d
 
 
-def _prep_for_impute(X):
+def _prep_for_impute(X, bounds=None):
     """Remove infinities, winsorise extreme values (0.5%-99.5%) and z-score each column.
-    Ratio features can explode when a denominator is close to zero; this keeps imputers stable."""
+    If `bounds` is passed, reuse (lo, hi, mu, sd) fitted on training rows to avoid leakage."""
     X = X.replace([np.inf, -np.inf], np.nan).astype(float)
-    X = X.clip(lower=X.quantile(0.005), upper=X.quantile(0.995), axis=1)
-    mu = X.mean()
-    sd = X.std().replace(0, 1).fillna(1)
-    return (X - mu) / sd, mu, sd
+    if bounds is None:
+        lo = X.quantile(0.005)
+        hi = X.quantile(0.995)
+        Xc = X.clip(lower=lo, upper=hi, axis=1)
+        mu = Xc.mean()
+        sd = Xc.std().replace(0, 1).fillna(1)
+        bounds = (lo, hi, mu, sd)
+    else:
+        lo, hi, mu, sd = bounds
+        Xc = X.clip(lower=lo, upper=hi, axis=1)
+    return (Xc - mu) / sd, bounds
 
 
 def evaluate_imputers(X: pd.DataFrame, frac=0.1, seed=42, max_rows=2500):
     rng = np.random.default_rng(seed)
-    Xp, _, _ = _prep_for_impute(X)
+    Xp, _ = _prep_for_impute(X)
     Xs = Xp.sample(min(len(Xp), max_rows), random_state=seed).reset_index(drop=True)
     arr = Xs.values.astype(float)
     obs = np.argwhere(~np.isnan(arr))
+    if len(obs) < 10:
+        return pd.DataFrame({"Imputer": ["Median"], "Normalised RMSE (lower = better)": [np.nan]})
     pick = obs[rng.choice(len(obs), size=max(10, int(frac * len(obs))), replace=False)]
     truth = arr[pick[:, 0], pick[:, 1]]
     masked = arr.copy()
@@ -209,28 +226,36 @@ def evaluate_imputers(X: pd.DataFrame, frac=0.1, seed=42, max_rows=2500):
     return rep.sort_values("Normalised RMSE (lower = better)").reset_index(drop=True)
 
 
-def auto_impute(X: pd.DataFrame, auto=True, seed=42):
+def auto_impute(X: pd.DataFrame, auto=True, seed=42, fit_mask=None):
     """Returns (filled frame, report frame, chosen imputer name).
-    Extreme values are winsorised, empty columns are set to 0, and if an imputer fails or returns
-    non-finite numbers the next best one is used (Median is the last resort), so this never crashes."""
+    If `fit_mask` is provided, imputer parameters are fitted only on `fit_mask` rows and applied to all rows."""
     X = X.replace([np.inf, -np.inf], np.nan)
     if not X.isna().any().any():
         return X.copy(), pd.DataFrame({"Info": ["No missing values in the selected features"]}), "None needed"
     empty = [c for c in X.columns if X[c].isna().all()]
     Xv = X.drop(columns=empty)
+    use_fit = fit_mask if (fit_mask is not None and fit_mask.sum() >= 10) else pd.Series(True, index=Xv.index)
+    Xv_fit = Xv.loc[use_fit]
+
     if auto:
-        rep = evaluate_imputers(Xv, seed=seed)
+        rep = evaluate_imputers(Xv_fit, seed=seed)
         order = list(rep.dropna().iloc[:, 0])
     else:
         rep = pd.DataFrame({"Imputer": ["Iterative (BayesianRidge)"], "Normalised RMSE (lower = better)": [np.nan]})
         order = ["Iterative (BayesianRidge)", "KNN (k=5)"]
     order += [n for n in ("Median",) if n not in order]
-    Xp, mu, sd = _prep_for_impute(Xv)
+
+    Xp_fit, bounds = _prep_for_impute(Xv_fit)
+    Xp_all, _ = _prep_for_impute(Xv, bounds=bounds)
+    _, _, mu, sd = bounds
+
     best, arr, failed = None, None, []
     for name in order:
         try:
-            out = _imputers(seed)[name].fit_transform(Xp.values)
-            if out.shape == Xp.shape and np.isfinite(out).all():
+            imp = _imputers(seed)[name]
+            imp.fit(Xp_fit.values)
+            out = imp.transform(Xp_all.values)
+            if out.shape == Xp_all.shape and np.isfinite(out).all():
                 best, arr = name, out
                 break
             failed.append(name)
@@ -238,7 +263,8 @@ def auto_impute(X: pd.DataFrame, auto=True, seed=42):
             failed.append(name)
     if arr is None:
         best = "Median"
-        arr = Xp.fillna(Xp.median()).fillna(0).values
+        med = Xp_fit.median().fillna(0)
+        arr = Xp_all.fillna(med).fillna(0).values
     filled = pd.DataFrame(arr, columns=Xv.columns, index=X.index) * sd + mu
     for c in empty:
         filled[c] = 0.0
@@ -361,6 +387,7 @@ class TorchNet:
 
     def fit(self, X, y, sample_weight=None):
         import torch
+        gen = torch.Generator(device="cpu").manual_seed(self.seed)
         torch.manual_seed(self.seed)
         self.dev_ = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.sc_ = StandardScaler().fit(np.asarray(X, dtype=float))
@@ -369,7 +396,7 @@ class TorchNet:
         ws = torch.ones_like(ys) if sample_weight is None else torch.tensor(
             np.asarray(sample_weight, dtype="float32")).view(-1, 1)
         n = len(Xs)
-        idx = torch.randperm(n)
+        idx = torch.randperm(n, generator=gen)
         nv = int(0.1 * n) if n >= 60 else 0
         va, tr = idx[:nv], idx[nv:]
         dev = self.dev_
@@ -378,7 +405,7 @@ class TorchNet:
         best, best_state, bad = float("inf"), None, 0
         for _ in range(self.epochs):
             self.m_.train()
-            perm = tr[torch.randperm(len(tr))]
+            perm = tr[torch.randperm(len(tr), generator=gen)]
             for i in range(0, len(perm), self.batch_size):
                 b = perm[i:i + self.batch_size]
                 xb, yb, wb = Xs[b].to(dev), ys[b].to(dev), ws[b].to(dev)
@@ -480,18 +507,33 @@ def _fit(model, X, y, w):
     return model
 
 
-def cross_validate(factories, X, y, years, w=None, seed=42, progress=None):
-    """Leave-one-year-out (falls back to 5-fold if fewer than 3 labelled years)."""
+def make_cv_splits(X, years, groups=None, strategy="loyo", n_splits=5, seed=42):
+    """Build train/test index splits for Leave-One-Year-Out (loyo), GroupKFold (group), or KFold (kfold)."""
     years = np.asarray(years)
-    uy = np.unique(years)
-    if len(uy) >= 3:
-        splits = [(np.where(years != u)[0], np.where(years == u)[0]) for u in uy]
-    else:
-        splits = list(KFold(5, shuffle=True, random_state=seed).split(X))
+    uy = np.unique(years[~pd.isna(years)])
+
+    if strategy == "group" and groups is not None:
+        g_arr = np.asarray(groups)
+        n_groups = len(np.unique(g_arr[~pd.isna(g_arr)]))
+        if n_groups >= 2:
+            gkf = GroupKFold(n_splits=min(n_splits, n_groups))
+            return list(gkf.split(X, groups=g_arr))
+
+    if strategy == "loyo" and len(uy) >= 3:
+        return [(np.where(years != u)[0], np.where(years == u)[0]) for u in uy]
+
+    kf = KFold(n_splits=min(n_splits, len(X)), shuffle=True, random_state=seed)
+    return list(kf.split(X))
+
+
+def cross_validate(factories, X, y, years, w=None, groups=None, strategy="loyo", seed=42, progress=None):
+    """Cross-validate models using Leave-One-Year-Out (LOYO), GroupKFold, or KFold."""
+    splits = make_cv_splits(X, years, groups=groups, strategy=strategy, seed=seed)
     oof, errors = {}, {}
+    y = np.asarray(y, dtype=float)
     for i, (name, fac) in enumerate(factories.items()):
         if progress:
-            progress(i / len(factories), f"Validating {name}")
+            progress(i / max(len(factories), 1), f"Validating ({strategy.upper()}) {name}")
         pred = np.full(len(y), np.nan)
         try:
             for tr, te in splits:
@@ -508,6 +550,8 @@ def metrics_table(oof, y):
     rows = []
     for n, p in oof.items():
         ok = ~np.isnan(p)
+        if not ok.any():
+            continue
         rows.append(dict(Model=n, R2=r2_score(y[ok], p[ok]),
                          RMSE=float(np.sqrt(mean_squared_error(y[ok], p[ok]))),
                          MAE=mean_absolute_error(y[ok], p[ok]),
@@ -523,15 +567,27 @@ def ensemble_weights(metrics, top_k=5):
     return pd.Series((w / w.sum()).values, index=top["Model"].values).to_dict()
 
 
-def fit_and_predict(factories, weights, X_lab, y_lab, X_new, w=None):
+def fit_and_predict(factories, weights, X_lab, y_lab, X_new, w=None, predict_models=None):
+    """Fit models on all labelled data.
+    - `predict_models`: iterable of model names to predict (defaults to all `factories`).
+    - `weights`: dict of {model_name: weight} used to compute the weighted ensemble `ens`.
+    """
     mu, sd = y_lab.mean(), y_lab.std() + 1e-9
-    preds, fitted = {}, {}
-    for name in weights:
-        m = _fit(factories[name](), X_lab, (y_lab - mu) / sd, w)
-        preds[name] = m.predict(X_new) * sd + mu
-        fitted[name] = m
-    ens = sum(weights[n] * preds[n] for n in weights)
-    return preds, ens, fitted
+    names_to_fit = list(dict.fromkeys(list(predict_models or factories.keys()) + list(weights.keys())))
+    preds, fitted, fit_errors = {}, {}, {}
+    for name in names_to_fit:
+        if name not in factories:
+            continue
+        try:
+            m = _fit(factories[name](), X_lab, (y_lab - mu) / sd, w)
+            preds[name] = m.predict(X_new) * sd + mu
+            fitted[name] = m
+        except Exception as e:
+            fit_errors[name] = str(e)[:150]
+    active_w = {n: wt for n, wt in weights.items() if n in preds}
+    w_sum = sum(active_w.values()) or 1.0
+    ens = sum((active_w[n] / w_sum) * preds[n] for n in active_w) if active_w else np.zeros(len(X_new))
+    return preds, ens, fitted, fit_errors
 
 
 def feature_importance(X, y, w=None, seed=42, light=False):
@@ -561,7 +617,6 @@ DEFAULT_ALIASES = {  # old / variant spelling -> current name (user can edit in 
     "buldana": "buldhana", "gondiya": "gondia", "yeotmal": "yavatmal",
     "nasik": "nashik", "sholapur": "solapur", "amaravati": "amravati",
 }
-# Marathi (Devanagari) district names -> current English name. Used internally so Marathi news is understood.
 MARATHI_ALIASES = {
     "लातूर": "latur", "नागपूर": "nagpur", "पुणे": "pune", "नाशिक": "nashik", "ठाणे": "thane", "पालघर": "palghar",
     "रायगड": "raigad", "रत्नागिरी": "ratnagiri", "सिंधुदुर्ग": "sindhudurg", "कोल्हापूर": "kolhapur",
@@ -588,7 +643,7 @@ def marathi_names_for(canon):
 
 
 _STOP = re.compile(r"\b(taluka|tahsil|tehsil|circle|mandal|district|dist|block|tq|tal)\b")
-_PUNCT = re.compile(r"[!-/:-@\[-`{-~।॥“”‘’–—]+")          # ASCII + Devanagari punctuation (letters/matras are kept)
+_PUNCT = re.compile(r"[!-/:-@\[-`{-~।॥“”‘’–—]+")
 _DEVNUM = str.maketrans("०१२३४५६७८९", "0123456789")
 
 
@@ -602,9 +657,9 @@ def _alias_regex(aliases):
     asc = [k for k in keys if k and k.isascii()]
     dev = [k for k in keys if k and not k.isascii()]
     parts = []
-    if asc:   # English names need word boundaries
+    if asc:
         parts.append(r"\b(?:" + "|".join(sorted(map(re.escape, asc), key=len, reverse=True)) + r")\b")
-    if dev:   # Marathi names are often glued to suffixes (लातूरमध्ये), so no trailing boundary
+    if dev:
         parts.append("(?:" + "|".join(sorted(map(re.escape, dev), key=len, reverse=True)) + ")")
     return re.compile("|".join(parts))
 
@@ -677,7 +732,7 @@ def analyse_text(text, regions, crop_words, default_year, aliases, source="", un
         canon_txt = _alias_sub(rx, aliases, _clean(ch))
         hit = regions[regions["canon"].apply(lambda c: re.search(rf"\b{re.escape(c)}\b", canon_txt) is not None)]
         ctx_txt = ch
-        if hit.empty and prev_hit is not None:      # region named in the previous sentence carries over
+        if hit.empty and prev_hit is not None:
             hit, ctx_txt = prev_hit, prev_txt + " " + ch
         prev_hit, prev_txt = (hit if not hit.empty and ctx_txt == ch else None), ch
         if hit.empty:
@@ -756,7 +811,7 @@ def read_report_file(name, data: bytes, regions, crop_words, default_year, alias
 
 
 def fetch_google_news(region, crop, year, max_items=8, timeout=15):
-    """Headlines from Google News RSS (needs internet). Swap for NewsAPI/GNews if you have a key."""
+    """Headlines from Google News RSS (needs internet)."""
     import urllib.parse
     import xml.etree.ElementTree as ET
     import requests
@@ -783,7 +838,6 @@ def fetch_google_news(region, crop, year, max_items=8, timeout=15):
     return items
 
 
-# ---------- multi-source news (state / local / agriculture / government press) with de-duplication
 NEWS_SOURCE_GROUPS = {
     "English press (state & national)": dict(lang="en", engine="google", examples="The Hindu, Times of India, Hindustan Times, Indian Express, Mid-day, Free Press Journal, Nagpur Today, Pune Mirror",
         domains=["thehindu.com", "timesofindia.indiatimes.com", "hindustantimes.com", "indianexpress.com",
@@ -799,7 +853,7 @@ NEWS_SOURCE_GROUPS = {
         domains=["pib.gov.in", "maharashtra.gov.in", "mahaagri.gov.in", "imd.gov.in"]),
     "Bing News (open web)": dict(lang="both", engine="bing", examples="any other site Bing News indexes", domains=[]),
 }
-SEARCH_TOPICS = {   # topic -> (English terms, Marathi terms)
+SEARCH_TOPICS = {
     "Drought / dry spell": (['drought', '"dry spell"', '"rainfall deficit"'], ['दुष्काळ', '"पावसाचा खंड"', '"कमी पाऊस"']),
     "Flood / excess rain": (['flood', '"heavy rain"', 'waterlogging', 'hailstorm'], ['अतिवृष्टी', 'पूर', 'गारपीट']),
     "Crop damage / loss": (['"crop damage"', '"crop loss"', 'panchnama'], ['"पीक नुकसान"', '"पिकांचे नुकसान"', 'पंचनामे']),
@@ -812,7 +866,7 @@ _NEWS_HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
 def _title_key(t):
-    t = re.sub(r"\s+[-–|]\s+[^-–|]{2,45}$", "", str(t))     # drop a trailing " - Publisher"
+    t = re.sub(r"\s+[-–|]\s+[^-–|]{2,45}$", "", str(t))
     return _clean(t)
 
 
@@ -844,7 +898,7 @@ class Deduper:
 
 
 def dedupe_evidence(df):
-    """Keep one row per story for each region and year (same story from other outlets/queries is dropped)."""
+    """Keep one row per story for each region and year."""
     if df is None or df.empty:
         return df
     keep, seen = [], {}
@@ -866,7 +920,7 @@ def _parse_rss(content):
     for it in ET.fromstring(content).iter("item"):
         d = {c.tag.split("}")[-1].lower(): (c.text or "") for c in it}
         link = d.get("link", "")
-        if "bing.com" in link and "url=" in link:              # Bing wraps the real address
+        if "bing.com" in link and "url=" in link:
             link = urllib.parse.parse_qs(urllib.parse.urlparse(link).query).get("url", [link])[0]
         try:
             pub = parsedate_to_datetime(d.get("pubdate", ""))
@@ -881,9 +935,8 @@ def _parse_rss(content):
 
 
 def fetch_news_multi(region, crop, year, groups, topics, extra="", aliases=None, deduper=None, per_query=12,
-                     timeout=15, pause=0.3):
-    """Search the chosen source groups for one region and season. Returns (articles, stats, errors).
-    Articles are de-duplicated (also against `deduper` from earlier calls)."""
+                     timeout=15, pause=0.3, sub_progress=None):
+    """Search the chosen source groups for one region and season. Returns (articles, stats, errors)."""
     import time
     import urllib.parse
     import requests
@@ -899,6 +952,8 @@ def fetch_news_multi(region, crop, year, groups, topics, extra="", aliases=None,
     arts, stats, errors = [], {}, []
 
     def run(label, url):
+        if sub_progress:
+            sub_progress(label)
         try:
             r = requests.get(url, headers=_NEWS_HEADERS, timeout=timeout)
             r.raise_for_status()
